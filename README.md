@@ -26,8 +26,8 @@ Every case runs in three states:
 It takes a few minutes. `--only 8f12af1` picks a case. `--slow` adds two slow tests. `--torch` adds one test that also needs
 `requirements-torch.txt`.
 
-`constraints.txt` fixes every library version. Checked with a clean install on Windows 11 and Ubuntu 24.04, except the
-`--torch` test, which ran only in the original environment. Not tried on macOS yet; on an Intel Mac two
+`constraints.txt` fixes every library version. Checked with a clean install on Windows, Linux and an Apple-silicon Mac, except the
+`--torch` test, which ran only in the original environment. Not tried on an Intel Mac, where two
 libraries (cryptography, onnxruntime) have no ready-made build.
 
 ## What is here
