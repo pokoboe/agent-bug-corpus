@@ -1,0 +1,334 @@
+"""Worker settings (pydantic-settings).
+
+Loaded from the process environment and/or `worker/.env` (copied from
+`infra/.env.example`). The worker uses the **service-role** key — it bypasses
+RLS and is the only component besides the crawler/backend-admin allowed to.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# worker/app/core/config.py -> parents[2] == worker/
+_WORKER_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=_WORKER_DIR / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # --- Supabase (service-role; bypasses RLS) ---
+    supabase_url: str
+    supabase_service_role_key: str
+
+    # --- Redis / arq signal transport ---
+    redis_url: str = "redis://localhost:6379"
+
+    # --- Worker runtime ---
+    # Which stage class this process may run: 'cpu' | 'gpu'. The GPU/CPU queue
+    # split is a locked decision; the skeleton ships only CPU stages
+    # (fingerprint, dedup_lookup, ingest) and a single arq queue. Routing GPU
+    # stages (Demucs/Whisper/pyannote) to a dedicated queue is a later step.
+    worker_queue: str = "cpu"
+    worker_max_jobs: int = 4
+    # Outer arq bound only. Protection layering (ADR-0017): per-phase hangs -> the
+    # stage watchdog (3x audio); worker death -> the lease/heartbeat flip; this value
+    # just caps a runaway job. 3600 killed legitimate 2 h shows (observed live:
+    # heavy ~30 min + per-chunk LLM synthesis 60-90 min > 1 h; synthesis has no
+    # resume, so every arq timeout restarted it from scratch until attempts ran out).
+    worker_job_timeout_seconds: int = 21600
+    # Job lease via heartbeat (ADR-0017): the runner touches jobs.updated_at every
+    # heartbeat_s while running; the recovery cron flips a running job whose
+    # updated_at is older than lease_s to retrying/failed (5 missed beats of margin).
+    job_heartbeat_s: int = 60
+    job_lease_s: int = 300
+    # Per-stage / chunked-phase watchdog: budget = max(floor, factor * audio seconds).
+    # Observed twice live (2026-06-10): an await that never resolves (hung socket the
+    # task-level timeout can't cancel) froze jobs at 0% CPU forever. The watchdog
+    # ABANDONS the hung task (doesn't await its cancellation) and raises, so the job
+    # fails -> retrying -> cron re-enqueues -> chunk-resume completes it.
+    stage_watchdog_floor_s: float = 1800.0
+    stage_watchdog_factor: float = 3.0
+    # Load the Whisper + diarization models at worker startup so the FIRST job
+    # doesn't pay the cold-load (~tens of seconds). Best-effort. Set false on
+    # CPU-only/dev hosts that should boot fast and lazy-load on demand.
+    worker_warm_models: bool = True
+
+    # --- Storage bucket names (created by migrations) ---
+    supabase_bucket_raw_audio: str = "raw-audio"
+    supabase_bucket_artifacts: str = "artifacts"
+
+    # --- ASR (P4): faster-whisper / CTranslate2 ---
+    # large-v3 @ int8_float16 fits the 6 GB RTX 2060 (validated). On a host without
+    # CUDA set WHISPER_DEVICE=cpu + WHISPER_COMPUTE_TYPE=int8.
+    whisper_model: str = "large-v3"
+    whisper_device: str = "cuda"
+    whisper_compute_type: str = "int8_float16"
+    whisper_beam_size: int = 5
+    # Cap VAD speech-segment length so a long music/speech bridge doesn't collapse
+    # into one giant segment that anchors its text at the wrong (early) timecode.
+    whisper_max_speech_s: float = 30.0
+    # With word_timestamps on, split a transcript segment wherever the gap between
+    # consecutive words exceeds this (a music/silence bridge) so text is anchored to
+    # where it's actually spoken, not the segment's early start.
+    whisper_split_gap_s: float = 5.0
+    # word_timestamps gives accurate per-word timing (enables the gap-split above) but
+    # adds ~2-5x to ASR via DTW alignment — the single biggest ASR cost lever. Set
+    # WHISPER_WORD_TIMESTAMPS=false to trade some timecode accuracy for speed.
+    whisper_word_timestamps: bool = True
+    # asr_error_correction: drop transcript segments whose Whisper no_speech_prob is at
+    # or above this (music/silence the VAD let through and Whisper hallucinated over).
+    whisper_max_no_speech: float = 0.6
+    # Language is detected ONCE up front and forced on every chunk. Detect by VOTING over
+    # this many speech windows (probability-weighted) instead of one: a single window can
+    # land on a section dense with foreign band names / vocal bleed and mis-detect a whole
+    # show (seen live: a Russian show detected as 'en', forcing garbled English everywhere).
+    whisper_lang_detect_windows: int = 5
+
+    # --- Diarization (P5): sherpa-onnx (ungated ONNX; NO torch) ---
+    # Speaker diarization via sherpa-onnx: a pyannote-segmentation-3.0 model exported
+    # to ONNX (MIT) + a CAM++ speaker-embedding ONNX (Apache-2.0), both ungated and
+    # downloaded out-of-band into worker/models/ (gitignored). Runs on CPU — fast and
+    # with zero VRAM contention against the resident Whisper model. `provider='cuda'`
+    # uses the GPU only if a CUDA-enabled sherpa-onnx build is installed; the default
+    # CPU wheel auto-falls back to CPU regardless.
+    diarization_segmentation_model: str = str(
+        _WORKER_DIR / "models" / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
+    )
+    diarization_embedding_model: str = str(
+        _WORKER_DIR / "models" / "3dspeaker_campplus_sv_zh_en_advanced.onnx"
+    )
+    diarization_provider: str = "cpu"
+    diarization_threshold: float = 0.8  # sherpa clustering; re-clustering below is the real lever
+    diarization_num_speakers: int = -1  # -1 = auto-estimate the count via threshold
+    diarization_num_threads: int = 8  # CPU sherpa-onnx is the bottleneck; stages are serial
+    # Re-cluster sherpa's over-split turns by speaker embedding (avg-linkage). Embeddings
+    # separate speakers cleanly (ground truth: intra ~0.52 vs cross ~0.11), so this
+    # collapses the raw clusters to the true count. `sim` = min inter-cluster mean cosine
+    # to merge — higher keeps distinct speakers apart (tune on real labelled data).
+    diarization_recluster: bool = True
+    diarization_recluster_sim: float = 0.4  # legacy (pre-silhouette threshold; unused)
+    # Speaker-count estimation (ADR-0014): instead of a fixed similarity threshold (which
+    # can't both keep distinct voices apart AND merge one voice's varied turns), pick K by
+    # silhouette over K=1..max. If no split beats `min_silhouette`, it's ONE speaker — this
+    # is what stops a single-host monologue from shattering into dozens of 'speakers'.
+    diarization_max_speakers: int = 8
+    diarization_min_silhouette: float = 0.18
+
+    # --- LLM synthesis (M1 / ADR-0015): local LLM via Ollama ---
+    # Powers the product layer: text_refinement (raw ASR -> coherent prose), summary, and
+    # (later) entity extraction. Runs AFTER transcription (batch, not real-time); Ollama
+    # manages its own GPU loading and falls back to CPU. The client is behind a small
+    # interface so an API backend can swap in (`llm_provider`).
+    llm_enabled: bool = True
+    llm_provider: str = "ollama"                       # 'ollama' | (future) 'api'
+    llm_base_url: str = "http://localhost:11434"
+    llm_model: str = "qwen2.5:7b"                       # Russian-capable instruct; tune per quality
+    llm_timeout_s: float = 600.0
+    llm_num_ctx: int = 8192                             # model context window (tokens)
+    llm_temperature: float = 0.2                        # low — faithful cleanup, not creative
+    # Keep the Ollama model resident across the job's MANY sequential synthesis calls
+    # (refine chunks + summary). NEVER 0 — that would reload weights between every chunk
+    # (ADR-0016 §1). The runner explicitly unloads the LLM when synthesis finishes.
+    llm_keep_alive: str = "10m"
+    # Synthesis (article + summary). Refine the transcript in chunks small enough to leave
+    # the model room to rewrite within num_ctx. `synth_summary_max_chars` is the single-pass
+    # threshold AND the reduce-batch cap of the map-reduce summary (ADR-0016 §2) — longer
+    # articles are summarized per chunk then reduced; nothing is truncated away.
+    synth_chunk_words: int = 1800
+    synth_summary_max_chars: int = 12000
+    # Tail-stitch (ADR-0016 §3): pass the previous chunk's last N refined words as
+    # non-emitted context so sentences flow across chunk seams. 0 disables.
+    synth_stitch_words: int = 120
+    # Marker round-trip guard (NEW-3): the refine LLM (small model) can drop a `[[N]]`
+    # marker and SHIFT the surviving markers' bodies, so a valid marker carries another
+    # block's text. Apply a cleaned block only if it shares >= this fraction of content
+    # tokens with the block's own raw text; otherwise keep the raw text (which is correct,
+    # just unpolished). Wide margin: legit cleaning stays >0.6, a shifted body is ~0.
+    synth_refine_min_overlap: float = 0.4
+    # Reading view (timecoded cleaned transcript): a speech block ends on a speaker
+    # change, a silence gap > reading_block_gap_s, a music-track start, or once it
+    # reaches reading_block_max_words (a navigation split inside a long monologue).
+    reading_block_gap_s: float = 12.0
+    reading_block_max_words: int = 220
+    # Drop a reading speech block whose overlap with a music track span is >= this fraction of
+    # its duration (ADR-0024): sung lyrics / played records / sung idents are inside a track,
+    # genuine DJ talk is between tracks (after talk-island trimming), so this keeps host talk.
+    reading_suppress_frac: float = 0.6
+    # --- Entity layer (M2, ADR-0016 §4-5) ---
+    # Extraction runs inside the synthesis LLM window (one JSON call per refined
+    # chunk, merged in code); resolution is the separate ENTITY_RESOLUTION job.
+    # Caps bound the LLM output AND the resolution payload size; sim thresholds are
+    # pg_trgm similarity() floors for auto-link (topics) / auto-propose (people).
+    entity_extraction_enabled: bool = True
+    entity_max_people: int = 10
+    entity_max_topics: int = 10
+    entity_max_music: int = 20
+    entity_topic_sim_threshold: float = 0.45
+    entity_person_sim_threshold: float = 0.55
+    # Artists canon (M3a): trigram floor for matching a Shazam artist string to an
+    # existing artist entity (higher than topics — artist names are short/precise).
+    entity_artist_sim_threshold: float = 0.6
+    # Model-lifecycle (ADR-0016 §1): 7B-Q4 (~4.7 GB) + Whisper int8 (~1.6 GB) can't
+    # co-reside on 6 GB. Under the GPU single-flight lock, synthesis frees the cached
+    # CTranslate2 Whisper model, runs the LLM resident, then unloads it and re-warms
+    # Whisper. Only engages when whisper_device='cuda'; disable on bigger GPUs.
+    synth_gpu_lifecycle: bool = True
+
+    # --- Chunk-parallel transcribe (ADR-0014): scale to 1-2 h archives ---
+    # Long files are split at structure seams and processed with resource overlap (ASR on
+    # GPU ‖ diarization on CPU ‖ music on network), then merged with global speaker
+    # reconciliation. Also keeps per-chunk turn counts small so the O(n^3) re-clustering
+    # never blows up on long files. Only engages when audio_s > chunk_max_s.
+    transcribe_chunked: bool = True
+    chunk_engage_s: float = 2700.0         # only chunk files longer than this (~45 min);
+                                           # shorter files run the simpler linear path
+                                           # (chunking's payoff is avoiding the O(n^3)
+                                           # re-cluster cap on long files, not speed yet).
+    chunk_target_s: float = 480.0          # aim ~8 min per chunk
+    chunk_min_s: float = 120.0             # merge a shorter tail back
+    chunk_max_s: float = 720.0             # hard cap on a single chunk
+    chunk_cpu_concurrency: int = 2         # concurrent diarization chunks (CPU cores)
+
+    # --- Dedup gate (P7): self-consistent acoustic fingerprint (numpy; no fpcalc) ---
+    # The fingerprint/dedup_lookup stages detect a re-upload of existing content BEFORE
+    # any heavy stage runs. Compares against our OWN recordings only (Postgres array
+    # overlap), so AcoustID/Chromaprint compatibility is unnecessary. `chromaprint_fpcalc_path`
+    # is a future hook to swap in a real fpcalc binary.
+    dedup_overlap_threshold: float = 0.8  # window-hash overlap fraction => duplicate
+    chromaprint_fpcalc_path: str = ""      # optional: path to fpcalc.exe (unused by default)
+
+    # --- Source separation (P7): Demucs vocal isolation for speech-over-music ---
+    # Heavy ML (torch + demucs, GPU) — ADR-0013. Best-effort + failure-isolated: any
+    # load/OOM/decode error falls back to the raw mix and the job still completes.
+    # Runs first; the runner routes the vocals stem to ASR/diarization/voice_embedding
+    # while music_recognition keeps the raw mix.
+    # OFF by default (ADR-0014): the Exotica A/B showed GLOBAL Demucs strips music to
+    # near-silence and Whisper then hallucinates "subtitle credit" artifacts on the
+    # residual (the no-Demucs run was cleaner). Re-enable per-segment (speech-over-music
+    # only) once a precise structure detector exists. SOURCE_SEPARATION_ENABLED=true to force.
+    source_separation_enabled: bool = False
+    source_separation_model: str = "htdemucs"
+    source_separation_device: str = "cuda"   # auto-falls back to CPU on CUDA OOM
+    source_separation_overlap: float = 0.25  # demucs segment overlap
+    source_separation_timeout_s: float = 1800.0  # hard cap on the isolated demucs subprocess
+
+    # --- Voice embedding (P7): per-speaker 192-d voice vectors, INTERNAL-ONLY ---
+    # GDPR Art. 9 (biometric special category). Reuses the diarization CAM++ extractor
+    # (no extra model / no torch). One mean L2-normalized vector per diarized speaker,
+    # sampling its longest turns up to `budget_s` seconds. Persisted to
+    # speaker_embeddings (service_role only); never exposed publicly. ADR-0007.
+    voice_embedding_enabled: bool = True
+    voice_embedding_budget_s: float = 60.0  # max audio sampled per speaker (cost bound)
+
+    # --- Music recognition (P6): shazamio / Shazam (free, NO key; unofficial API) ---
+    # Best-effort + failure-isolated: any Shazam/network/rate-limit error -> 0 tracks
+    # and the transcribe job still completes. The audio is chunked into windows, each
+    # recognized via Shazam; the finalizer dedups consecutive identical matches into
+    # timecoded tracks. Set MUSIC_ENABLED=false to skip music recognition entirely.
+    music_enabled: bool = True
+    music_window_seconds: float = 20.0
+    music_request_delay: float = 0.7  # retry backoff vs Shazam rate-limits
+    music_max_windows: int = 60       # cap calls / time on long files (>=1 probe/song-block)
+    music_concurrency: int = 3        # parallel Shazam calls (bounded; retry covers throttle)
+    # Hard per-call timeout on shazam.recognize: a hung socket otherwise never resolves
+    # (not an error — an eternal await) and wedges the whole job. Timeout counts as a
+    # failed attempt -> retry once -> window skipped (stage stays best-effort).
+    music_recognize_timeout_s: float = 30.0
+    # Global CROSS-JOB Shazam throttle (ADR-0018): one token bucket per worker process,
+    # acquired before every recognize call. Bounds the sustained rate at backfill scale
+    # (per-job music_concurrency alone multiplies by the number of parallel jobs).
+    music_global_rate: float = 1.0   # tokens (calls) per second, all jobs combined
+    music_global_burst: int = 3      # short bursts up to this many calls
+
+    # --- MBID enrichment (ADR-0018): ISRC -> MusicBrainz recording, in entity_resolution ---
+    # Canonical music node for the M3 wiki. Each ISRC is resolved ONCE per archive
+    # lifetime (isrc_mbid_cache); MusicBrainz etiquette: >=1s between calls + a
+    # descriptive User-Agent. Best-effort — failures never fail the job.
+    mbid_enrichment_enabled: bool = True
+    musicbrainz_base_url: str = "https://musicbrainz.org/ws/2"
+    musicbrainz_rate_s: float = 1.1      # min seconds between MusicBrainz calls
+    musicbrainz_timeout_s: float = 15.0
+    musicbrainz_user_agent: str = (
+        "RadioTranscribe/0.1 (non-commercial radio archive; contact@example.org)"
+    )
+    # Structure-driven recognition (ADR-0014): when the runner supplies a structure map,
+    # sample WITHIN music blocks (every stride_s, skipping the intro talk-over) instead of
+    # blind whole-file sampling — concentrates the budget on music => far better coverage.
+    music_block_stride_s: float = 60.0    # spacing of probes inside a music block
+    music_block_intro_skip_s: float = 8.0  # skip the talk-over at a block's start
+    music_min_block_s: float = 15.0        # ignore music slivers shorter than this
+    # A music region with no Shazam match >= this long -> an "unrecognized track"
+    # placeholder (start/end only) the moderator can identify by hand (foundation for
+    # better recognition next). Higher than music_min_block_s to skip jingles/stings.
+    music_min_track_s: float = 30.0
+    # --- Music-recognition rework (ADR-0022): ASR-coverage region refine + multi-chunk vote ---
+    # A structure "speech" span whose ASR TIME-coverage is below this is reclassified as
+    # music (vocal rock / live concert that the spectral discriminator + ASR both miss).
+    music_asr_speech_cover: float = 0.15
+    # Ignore likely-hallucination ASR segments (low confidence) when summing coverage, so a
+    # confident Whisper hallucination over music can't "defend" the region from reclassifying.
+    music_asr_conf_floor: float = 0.3
+    # Multi-chunk voting: sample N chunks inside an uncertain track candidate and require
+    # >= vote_min agreeing Shazam matches to confirm a title (else -> unrecognized). The
+    # vote budget caps the EXTRA Shazam calls beyond the coarse pass (rate-limit safety).
+    music_vote_chunks: int = 3
+    music_vote_min: int = 2
+    music_vote_budget: int = 24
+    # Bridge a single missed/None window inside one track so it isn't split into two bogus
+    # unrecognized fragments; also the max gap to merge adjacent unrecognized spans.
+    music_gap_merge_s: float = 45.0
+    # A music region this long with no confirmed title is a continuous performance (concert)
+    # -> ONE unrecognized track spanning it, never chopped into spurious sub-tracks.
+    music_concert_min_s: float = 480.0
+    # --- Event-driven sampling (ADR-0023): probe by song, not by clock ---
+    # Speech regions are hard boundaries (music before/after = different songs). Within a
+    # non-stop music region, songs are split at near-silent gaps (vinyl track changes): a
+    # run of frames below dip_frac*median-RMS lasting >= gap_s is a boundary. Recognition
+    # then probes (the music_block_stride_s window plan) and tiles/dedups PER BLOCK, so a
+    # match never smears across a real song/talk boundary; same-title splits are merged.
+    music_energy_dip_frac: float = 0.12   # silence threshold vs the region's median RMS
+    music_energy_gap_s: float = 1.0       # min near-silent run to count as a track boundary
+    # --- Talk-island boundaries (ADR-0024): DJ talk is a hard boundary, trimmed off regions ---
+    # On compressed FM rips the energy split + spectral discriminator miss the DJ talk between
+    # songs, so one Shazam label smears over [tail of A][DJ recap][intro to B][song B]. The
+    # tell is the ASR TEXT: intros/outros are full of DJ cues ("that was", "from the album",
+    # "прозвучала") that never appear in lyrics. ASR segments chained by gaps <= talk_gap_s
+    # form a run; a run >= talk_min_s long scoring >= talk_cue_min DJ-cue points is a host
+    # island -> removed from the music region (splits a DJ break, trims an intro/outro edge).
+    music_talk_gap_s: float = 6.0
+    music_talk_min_s: float = 9.0
+    music_talk_cue_min: int = 2
+    # ADR-0024 amend: diarization is the PRIMARY signal. When the HOST (dominant speaker) is
+    # talking over a run it's a boundary with NO cue words needed — and a host announcement
+    # between songs is often short, so it gets a lower length bar than the cue-only path.
+    music_talk_host_min_s: float = 4.0
+    # host-identification-plan Phase 2: merge diarization clusters whose voice embeddings are
+    # this close (cosine) — recovers an over-split host. High so only a near-identical voice
+    # merges (the silhouette re-clustering already handles the general case).
+    host_merge_sim: float = 0.85
+    # host-identification-plan Phase 3: a recording's host is matched against known host
+    # voiceprints (`hosts.centroid`). A match within this cosine DISTANCE (1 - cosine), clearly
+    # closer than the runner-up by >= margin, is proposed (human-gated) as the recording's host.
+    host_match_max_distance: float = 0.25
+    host_match_margin: float = 0.05
+    # Announcement recognizer (Phase A, announcement-recognizer-plan.md). Host speech is chunked
+    # by time so each extracted name gets an approximate time; a resolved identity anchors to an
+    # unrecognized track overlapping its chunk +/- margin.
+    announce_enabled: bool = True       # auto-run the recognizer in the synthesis window
+    announce_chunk_s: float = 240.0
+    announce_anchor_margin_s: float = 120.0
+    # NEW-2: when MusicBrainz can't resolve an extracted (artist, title) but it's already grounded
+    # in the host's words (Phase C), still propose it — raw, no mbid — instead of dropping. Lifts
+    # recall on niche / non-Latin catalogues (RU shows, obscure punk) where MB has no entry.
+    announce_unresolved_fallback: bool = True
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]  # values supplied via env/.env

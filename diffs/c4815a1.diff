@@ -1,0 +1,163 @@
+--- old/backend/app/repositories/public_repo.py
++++ fix/backend/app/repositories/public_repo.py
+@@ -127,6 +127,17 @@
+     tracks = []
+     for t in merged:
+         t["artist_slug"] = (t.get("artists") or {}).get("slug")
++        if not editor:
++            # The SAME editor-only signals the reading pass strips below. They were gated
++            # there ("boundary_confidence derives from PUBLIC track rows") and then shipped
++            # unconditionally on every element of this array — so an anonymous reader got
++            # back the recognition confidences the code had just gone out of its way to
++            # hide. `proposed` likewise relied purely on the RLS `status <> 'proposed'`
++            # predicate: one regression there and unconfirmed machine guesses publish as
++            # fact. Belt AND braces, at the single assembly point.
++            t.pop("proposed", None)
++            t["boundary_confidence"] = None
++            t["confidence"] = None
+         tracks.append(Track.model_validate(t))
+     reading_blocks = compose_reading(row.get("reading") or [], merged, absorbed, dropped)
+     # Studio L5: overlay the moderator's speech-block corrections (text + boundary timing +
+@@ -144,8 +155,17 @@
+         _annotate_block_confidence(reading_blocks, row.get("transcripts", []), tracks)
+         # Inline proper-noun anchors (ADR-0033 Phase 3) — read-time, editor-only. Matched
+         # against the FINAL displayed text (post-overrides), so they survive re-synthesis.
++        # Same GDPR Art. 9 filter the `people` array applies below: an UNCONFIRMED
++        # voiceprint-derived host association is not a public fact. It was passed through
++        # raw here, so the identity the `people` list deliberately withholds came back as an
++        # inline anchor carrying the host slug and host_id (`_entity_index` only skips
++        # 'rejected'). Filter before the pass, not after.
++        anchor_people = [
++            p for p in row.get("recording_people", [])
++            if not (p.get("source") == "voiceprint" and p.get("status") != "confirmed")
++        ]
+         annotate_anchors(
+-            reading_blocks, row.get("recording_people", []),
++            reading_blocks, anchor_people,
+             row.get("recording_topics", []), merged,
+             row.get("recording_artist_mentions", []),
+         )
+@@ -337,7 +357,10 @@
+             ents = self._active("hosts")
+             ids = [e["id"] for e in ents]
+             counts: dict = defaultdict(set)
+-            for table in ("speakers", "recording_people"):
++            # PostgREST rejects `host_id=in.()` with a 400, so an archive with no active
++            # host answered 500 on the anonymous /public/hosts index — the empty state the
++            # homepage is most likely to hit first.
++            for table in ("speakers", "recording_people") if ids else ():
+                 q = (
+                     self._client.table(table)
+                     .select("host_id, recording_id")
+--- old/backend/app/services/fusion.py
++++ fix/backend/app/services/fusion.py
+@@ -49,9 +49,18 @@
+ 
+ 
+ def _title_key(title: str | None) -> str:
++    """Normalized title for the same-title merge: punctuation folded, leading articles
++    dropped, the REST kept.
++
++    It used to return `toks[0]` — the first non-article word — so "The Wall" and "Wall
++    Street Shuffle" shared a key, as did "Love Me Do" and "Love Story". With a low
++    boundary confidence between them (routine on a smooth DJ transition) `merge_tracks_for_view`
++    absorbed the second into the first: one row where two songs played, the wrong title, a
++    duration spanning both, and the absorbed track's inline marker deleted from the reading.
++    The docstring said "same-title" — now the key implements it."""
+     s = re.sub(r"\s+", " ", re.sub(r"[^\w ]+", " ", (title or "").lower())).strip()
+     toks = [t for t in s.split() if t not in _ARTICLES]
+-    return toks[0] if toks else ""
++    return " ".join(toks)
+ 
+ 
+ def merge_tracks_for_view(
+@@ -100,14 +109,29 @@
+         return tracks, set()
+     out: list[dict] = []
+     dropped: set = set()
++    # Partition FIRST, exactly as `apply_reading_overrides` does. Ranking every override by
++    # raw overlap let a machine `proposed` row that happens to span more of the track beat a
++    # human `confirmed` one: the editor's corrected artist/title/mbid and moved boundaries
++    # were silently dropped, so the studio showed the uncorrected machine track (plus the
++    # suggestion the editor had already accepted) while anonymous readers — for whom RLS
++    # filters proposed rows out entirely — saw the corrected version. The two surfaces the
++    # module docstring promises cannot drift, drifted.
++    decided = [ov for ov in overrides if ov.get("status") != "proposed"]
++    proposals = [ov for ov in overrides if ov.get("status") == "proposed"]
+     for t in tracks:
+         ts, te = float(t["start_sec"]), float(t.get("end_sec") or t["start_sec"])
+         best, best_ov = None, 0.0
+-        for ov in overrides:
++        for ov in decided:
+             o = _overlap(ts, te, float(ov["start_sec"]),
+                          float(ov.get("end_sec") or ov["start_sec"]))
+             if o > best_ov:
+                 best, best_ov = ov, o
++        if best is None:  # no human verdict on this track — a proposal may ride along
++            for ov in proposals:
++                o = _overlap(ts, te, float(ov["start_sec"]),
++                             float(ov.get("end_sec") or ov["start_sec"]))
++                if o > best_ov:
++                    best, best_ov = ov, o
+         if best is None:
+             out.append(t)
+             continue
+--- old/tooling/verify_fusion_unit.py
++++ fix/tooling/verify_fusion_unit.py
+@@ -199,6 +199,44 @@
+     assert pub[0].get("confidence") is None, pub
+ 
+ 
++
++def test_verdict_beats_proposal():
++    """A human `confirmed` override must win over a machine `proposed` one that merely
++    overlaps the track MORE. Ranking every override by raw overlap silently dropped the
++    editor's corrected identity and boundaries, so the studio showed the uncorrected machine
++    track while anonymous readers (RLS hides proposed rows) saw the corrected one."""
++    from app.services.fusion import apply_track_overrides
++
++    tracks = [{"id": "t1", "start_sec": 100.0, "end_sec": 200.0,
++               "artist": "Sparky D", "title": "Wrong"}]
++    overrides = [
++        # the proposal spans MORE of the track (overlap 100 vs 95) but is only a suggestion
++        {"start_sec": 100.0, "end_sec": 400.0, "status": "proposed",
++         "artist": "Machine Guess", "title": "Machine Title", "mbid": None},
++        {"start_sec": 105.0, "end_sec": 200.0, "status": "confirmed",
++         "artist": "Prefuse 73", "title": "The End of Biters", "mbid": None},
++    ]
++    out, _dropped = apply_track_overrides(tracks, overrides)
++    assert out[0]["artist"] == "Prefuse 73", out[0]
++    assert out[0].get("overridden") is True, out[0]
++    assert "proposed" not in out[0] or out[0].get("proposed") is None, out[0]
++
++    # with NO human verdict, the proposal still rides along for the editor to accept
++    out2, _ = apply_track_overrides(tracks, [overrides[0]])
++    assert out2[0]["artist"] == "Sparky D" and out2[0]["proposed"]["artist"] == "Machine Guess"
++
++
++def test_title_key_is_the_whole_title():
++    """Two different songs whose titles merely START with the same word must not merge."""
++    from app.services.fusion import _title_key
++
++    assert _title_key("The Wall") != _title_key("Wall Street Shuffle")
++    assert _title_key("Love Me Do") != _title_key("Love Story")
++    # ...while the same title in different casing/punctuation still matches
++    assert _title_key("The Good Life") == _title_key("good life!")
++    assert _title_key(None) == ""
++
++
+ def main():
+     test_merge()
+     test_compose_reading()
+@@ -206,7 +244,10 @@
+     test_track_studio_fields()
+     test_reading_overrides()
+     test_block_confidence()
+-    print("OK  fusion unit (merge · reconciliation · L5 overrides · studio fields · block confidence)")
++    test_verdict_beats_proposal()
++    test_title_key_is_the_whole_title()
++    print("OK  fusion unit (merge · reconciliation · L5 overrides · studio fields · "
++          "block confidence · verdict precedence · title key)")
+ 
+ 
+ if __name__ == "__main__":

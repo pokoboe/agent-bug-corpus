@@ -1,0 +1,113 @@
+--- old/tooling/verify_segmentation_unit.py
++++ fix/tooling/verify_segmentation_unit.py
+@@ -44,7 +44,7 @@
+     return np.zeros(int(SR * seconds), dtype=np.float32)
+ 
+ 
+-def _regions(scores, margin, total=300.0, spans=None, min_talk=0.0):
++def _regions(scores, margin, total=300.0, spans=None, min_talk=0.0, settings=None):
+     """Run the real `vad_music_regions` with VAD and the model both stubbed."""
+     spans = spans if spans is not None else [[20.0, 40.0], [100.0, 120.0], [200.0, 220.0]]
+     real_spans, real_score = S.vad_talk_spans, S.talk_is_music
+@@ -58,7 +58,7 @@
+ 
+         S.talk_is_music = fake
+         regions = S.vad_music_regions(_samples(total), SR, 5.0, 15.0, min_talk, 0.0, 0.0,
+-                                      margin, None)
++                                      margin, settings)
+         return [(r.start, r.end) for r in regions], seen
+     finally:
+         S.vad_talk_spans, S.talk_is_music = real_spans, real_score
+@@ -112,6 +112,40 @@
+     _, seen_short = _regions([-0.4, -0.4], 0.20, spans=short, min_talk=12.0)
+     check("a run shorter than min_talk_s is never scored",
+           len(seen_short) == 2 and 5.0 not in seen_short, str(seen_short))
++
++    print("\n== SPEC-0030 A: a short link is kept only when the model is sure it is talk ==")
++    # REC-8558e656: John Peel's links run 8.9-11.8 s and score d -0.44..-0.54; fmd175 610 s is
++    # an 8.4 s VAD hit inside a song scoring +0.08. Same three-run layout as above, the middle
++    # run 11.8 s (a link) or 8.4 s (the song hit) or 7.0 s (under the floor).
++    from types import SimpleNamespace
++    cfg = SimpleNamespace(segmentation_short_talk_min_s=8.0, segmentation_short_talk_max_d=-0.20)
++    link = [[20.0, 40.0], [100.0, 111.8], [200.0, 220.0]]
++    kept, seen_l = _regions([-0.4, -0.5, -0.4], 0.20, spans=link, min_talk=12.0, settings=cfg)
++    check("an 11.8 s run the model calls talk (d=-0.5) is KEPT — the Peel link",
++          len(kept) == 4, str(kept))
++    check("…and it was scored, not waved through on length",
++          any(abs(x - 11.8) < 1e-6 for x in seen_l), str(seen_l))
++    hit = [[20.0, 40.0], [100.0, 108.4], [200.0, 220.0]]
++    song, _ = _regions([-0.4, +0.08, -0.4], 0.20, spans=hit, min_talk=12.0, settings=cfg)
++    check("an 8.4 s run at d=+0.08 (inside the margin) is DROPPED — fmd175 610 s",
++          len(song) == 3, str(song))
++    unsure, _ = _regions([-0.4, -0.10, -0.4], 0.20, spans=link, min_talk=12.0, settings=cfg)
++    check("a short run between max_d and the margin (d=-0.10) is DROPPED", len(unsure) == 3,
++          str(unsure))
++    blind, _ = _regions([-0.4, None, -0.4], 0.20, spans=link, min_talk=12.0, settings=cfg)
++    check("a short run nobody scored (d=None) is DROPPED, unlike a long one",
++          len(blind) == 3, str(blind))
++    tiny = [[20.0, 40.0], [100.0, 107.0], [200.0, 220.0]]
++    under, seen_t = _regions([-0.4, -0.4], 0.20, spans=tiny, min_talk=12.0, settings=cfg)
++    check("a 7 s run (under the floor) is dropped and never scored",
++          len(under) == 3 and not any(abs(x - 7.0) < 1e-6 for x in seen_t), str(seen_t))
++    old, _ = _regions([-0.4, -0.4], 0.20, spans=link, min_talk=12.0, settings=None)
++    check("no settings -> the pre-SPEC-0030 behaviour (the short run dropped)",
++          len(old) == 3, str(old))
++    off = SimpleNamespace(segmentation_short_talk_min_s=8.0, segmentation_short_talk_max_d=-0.20)
++    nomodel, seen_o = _regions([-0.9, -0.9, -0.9], 0.0, spans=link, min_talk=12.0, settings=off)
++    check("discriminator off (margin 0) -> the short run is dropped on length, model not called",
++          len(nomodel) == 3 and seen_o == [], f"{nomodel} {seen_o}")
+ 
+     print("\n== the mistake that would delete every break ==")
+     # /code-review, 2026-09-14: swapping the Speech/Music indices survived all eleven checks
+--- old/worker/app/pipeline/structure.py
++++ fix/worker/app/pipeline/structure.py
+@@ -727,10 +727,23 @@
+     # list meant `talk_pulse` and `talk_zcr_var` ran TWICE per run whenever they were enabled —
+     # and on different bounds, since `runs` carries `round(x, 2)` while `talk` held the raw span,
+     # so a 11.997 s run was dropped by one copy and kept by the other. (/code-review, 2026-09-16.)
++    # SPEC-0030 A: a run in [short_min, min_talk_s) is not dropped on length alone — it goes to
++    # the discriminator below and survives only on a CONFIDENT talk score. Only with the
++    # discriminator on: without a model there is nothing to be confident with, and the length
++    # rule stands as it was. `settings` is None in the eval tools that predate this.
++    short_min = float(getattr(settings, "segmentation_short_talk_min_s", 0.0) or 0.0)
++    short_max_d = float(getattr(settings, "segmentation_short_talk_max_d", -1.0))
++    if talk_music_margin <= 0:
++        short_min = 0.0
++    on_trial: set[int] = set()  # indexes of short runs the model must clear
+     if min_talk_s > 0:
+-        for r in runs:
+-            if r["end"] - r["start"] < min_talk_s:
+-                _drop(r, "short")
++        for i, r in enumerate(runs):
++            length = r["end"] - r["start"]
++            if length < min_talk_s:
++                if short_min > 0 and length >= short_min:
++                    on_trial.add(i)
++                else:
++                    _drop(r, "short")
+     # ADR-0045: drop a run with a BEAT under it. Length (`min_talk_s`) is a proxy for the same
+     # thing and a weaker one — measured AUC 0.912 against pulse's 0.965, and on N176 sustained
+     # vocals merge into runs as long as a real break, which is where ADR-0042 lost its precision.
+@@ -754,7 +767,7 @@
+     # no model, or an inference error — keeps the run: this pass is additive and a missing model
+     # must leave the segmentation exactly as VAD produced it, never empty it.
+     if talk_music_margin > 0:
+-        for r in runs:
++        for i, r in enumerate(runs):
+             if not r["kept"]:
+                 continue        # already dropped by length / pulse / zcr — never scored
+             d = talk_is_music(
+@@ -764,7 +777,12 @@
+             # is additive, and it stays unvetted because nothing judged it.
+             r["d"] = d
+             r["scored"] = d is not None
+-            if d is not None and d > talk_music_margin:
++            if i in on_trial:
++                # A short run is the exception to "None keeps": it was only spared the length
++                # rule to be judged, so an unjudged one goes back to being too short.
++                if d is None or d > short_max_d:
++                    _drop(r, "short")
++            elif d is not None and d > talk_music_margin:
+                 _drop(r, "music")
+ 
+     # EVERY run VAD found is returned, each flagged `kept` and `drop`. Returning only the

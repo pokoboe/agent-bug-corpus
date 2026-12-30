@@ -1,0 +1,52 @@
+--- old/tooling/verify_setlist_unit.py
++++ fix/tooling/verify_setlist_unit.py
+@@ -217,6 +217,23 @@
+       and props[0]["mbid"] == "m1")
+ check("empty candidates -> no proposals", fuse_setlist([], blocks, tracks, S) == [])
+ 
++# CATALOG GATE (2026-07-22). "Betas - Blue Night" is grounded in the reading, is not a
++# duplicate and is not junk — the only thing wrong with it is that MusicBrainz has no such
++# record. Gated (the default), it must NOT reach the moderator as a proposal: un-validated
++# LLM text lifted out of a garbled transcript is what made REC-0496f4db's tracklist noise.
++S_gated = SimpleNamespace(**{**vars(S), "announce_unresolved_fallback": False})
++check("catalog gate: an MB-unresolvable candidate is not proposed",
++      fuse_setlist(music, blocks, tracks, S_gated, resolve=lambda a, t: None) == [])
++# ...and the escape hatch still works for a catalogue MB doesn't cover.
++S_open = SimpleNamespace(**{**vars(S), "announce_unresolved_fallback": True})
++open_props = fuse_setlist(music, blocks, tracks, S_open, resolve=lambda a, t: None)
++check("fallback ON still proposes the unresolved candidate",
++      len(open_props) == 1 and open_props[0]["artist"] == "Betas"
++      and open_props[0]["mbid"] is None)
++# The gate must never drop a candidate MB DID resolve.
++check("catalog gate keeps a resolved candidate",
++      len(fuse_setlist(music, blocks, tracks, S_gated, resolve=_fake_resolve)) == 1)
++
+ print()
+ if FAILURES:
+     print(f"FAILED: {len(FAILURES)} check(s): {FAILURES}")
+--- old/worker/app/pipeline/setlist.py
++++ fix/worker/app/pipeline/setlist.py
+@@ -265,6 +265,9 @@
+                     best_key, best = key, c
+         if best is not None:
+             taken.add(id(best))
++            # The raw fallback survives only for callers that opted INTO un-gated proposals
++            # (announce_unresolved_fallback); fuse_setlist drops unresolved candidates before
++            # reaching here when the catalog gate is on.
+             ident = best.get("resolved") or {
+                 "artist": best["artist"], "title": best["title"], "mbid": None,
+             }
+@@ -305,6 +308,13 @@
+             c["resolved"] = resolve(c["artist"], c["title"])
+         except Exception:  # noqa: BLE001 — MB is additive; a failure just loses canonization
+             c["resolved"] = None
++    # CATALOG GATE: the same rule the chunk recognizer applies (announce.resolve_and_anchor).
++    # Both paths write to the SAME `track_overrides` overlay, so gating only one of them would
++    # leave the other free to publish un-validated LLM text as a proposal.
++    if not getattr(s, "announce_unresolved_fallback", False):
++        free = [c for c in free if c.get("resolved")]
++        if not free:
++            return []
+     slots = [
+         t for t in tracks
+         if not ((t.get("artist") or "").strip() or (t.get("title") or "").strip())

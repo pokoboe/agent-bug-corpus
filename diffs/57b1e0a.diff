@@ -1,0 +1,103 @@
+--- old/tooling/verify_chunked_lang_unit.py
++++ fix/tooling/verify_chunked_lang_unit.py
+@@ -68,7 +68,6 @@
+ import asyncio  # noqa: E402
+ 
+ import numpy as np  # noqa: E402
+-
+ from app.pipeline.stages.asr import _language_windows, detect_language  # noqa: E402
+ 
+ _STRUCT = [
+@@ -85,6 +84,26 @@
+ check("one window is not a vote: no language is forced (per-chunk auto-detect instead)",
+       asyncio.run(detect_language(_SAMPLES, _STRUCT)) is None)
+ 
++# --- VAD is the PRIMARY speech finder; the structure map is only the fallback --------------
++# Measured against the owner's hand-made split of N175 (2026-09-03): the spectral map finds
++# 0.7% of the real host speech and touches 1 of 14 DJ breaks, Silero VAD finds 94.6% at 91.4%
++# precision and touches 14 of 14. So a structure map that LIES must not be believed when real
++# speech is audible. Here the map claims the only speech is at 0-10 s (silence); the speech is
++# actually at 20 s, and the chosen window must contain it.
++from faster_whisper.audio import decode_audio  # noqa: E402
++
++_SPEECH = decode_audio(os.path.join(_ROOT, "tests", "fixtures", "sample_speech.wav"), 16000)
++_MIXED = np.zeros(16000 * 60, dtype="float32")
++_MIXED[16000 * 20 : 16000 * 20 + len(_SPEECH)] = _SPEECH
++_LYING = [{"kind": "speech", "start": 0.0, "end": 10.0},
++          {"kind": "music", "start": 10.0, "end": 60.0}]
++_win = _language_windows(_MIXED, _LYING, 5)
++check("VAD overrides a lying structure map (window holds the real speech, not the silence)",
++      len(_win) == 1 and float(np.abs(_win[0]).max()) > 0.01,
++      f"{len(_win)} window(s), peak {float(np.abs(_win[0]).max()) if _win else 0:.4f}")
++check("the fallback still works when VAD hears nothing (silent audio -> map's one region)",
++      len(_language_windows(_SAMPLES, _STRUCT, 5)) == 1)
++
+ print()
+ if failures:
+     print(f"FAILED: {len(failures)} check(s): {failures}")
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -136,16 +136,60 @@
+     return [r for r in rows if r["text"]]
+ 
+ 
++def _vad_speech_windows(samples, n: int, sr: int, max_s: float) -> list:
++    """The `n` longest SPEECH spans according to Silero VAD, as raw windows.
++
++    Silero is not a new dependency: faster-whisper already runs it on every transcribe
++    (`vad_filter=True`). It is here because the spectral structure map is not trustworthy as
++    a speech FINDER on this archive. Measured against the owner's hand-made split of
++    N175 (2026-09-03, 14 speech regions / 13 tracks, 21% speech):
++
++        spectral map   speech recall  0.7%   — 1 of 14 regions touched, 3 of its 4 "speech"
++                                              windows were false positives on music
++        Silero VAD     speech recall 94.6%   precision 91.4%  — 14 of 14 regions touched
++
++    That gap is the whole REC-0f9d2aa6 failure: the map's only qualifying region was 5.0 s of
++    MUSIC, it said 'es' at p=0.956, and a Russian show was decoded as Spanish end to end.
++    """
++    from faster_whisper.vad import VadOptions, get_speech_timestamps
++
++    spans = get_speech_timestamps(
++        samples,
++        VadOptions(
++            min_speech_duration_ms=500,
++            # 2000 ms (Silero's own default) measured best on N175: recall 95.1% vs 94.6% at
++            # 1000 ms and 93.7% at 500 ms. Shorter values SPLIT one utterance at its natural
++            # pauses, and each half can fall under the 5 s floor below — which is how a real
++            # speech region becomes invisible. Longer buys nothing and costs precision.
++            min_silence_duration_ms=2000,
++            max_speech_duration_s=max_s,
++            speech_pad_ms=200,
++        ),
++        sampling_rate=sr,
++    )
++    long = [t for t in spans if (t["end"] - t["start"]) / sr >= 5.0]
++    long.sort(key=lambda t: t["end"] - t["start"], reverse=True)
++    return [samples[t["start"]:t["end"]] for t in long[: max(1, n)]]
++
++
+ def _language_windows(samples, structure, n: int, sr: int = 16000, max_s: float = 30.0):
+     """Up to `n` representative SPEECH windows for language detection. One window can land on
+     a passage dense with foreign band names or vocal bleed and mis-detect a whole show, so we
+-    sample several: the longest speech regions from the structure map (genuine host talk sits
+-    between tracks). Falls back to windows spread across the file when there's no structure."""
++    sample several.
++
++    Silero VAD picks them (see `_vad_speech_windows` for the measurement that put it here).
++    The structure map is the FALLBACK, not the primary: it is advisory by design (ADR-0014)
++    and on 32 kbps FM rips it under-detects speech by 2-30x. Last resort is windows spread
++    evenly across the file."""
+     if samples is None or len(samples) == 0:
+         return []
+     win = int(max_s * sr)
+     out: list = []
+-    if structure:
++    try:
++        out = _vad_speech_windows(samples, n, sr, max_s)
++    except Exception:  # noqa: BLE001 — VAD is best-effort; fall through to the old path
++        out = []
++    if not out and structure:
+         speech = [
+             seg for seg in structure
+             if seg.get("kind") == "speech" and (seg["end"] - seg["start"]) >= 5.0

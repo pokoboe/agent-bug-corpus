@@ -1,0 +1,290 @@
+--- old/tooling/verify_music_resilience_unit.py
++++ fix/tooling/verify_music_resilience_unit.py
+@@ -95,29 +95,98 @@
+ # surfaced the moment SPEC-0007 flipped it. Pinning the setting here means neither branch can go
+ # dark again, whichever way the default points.
+ from app.core.config import get_settings as _gs  # noqa: E402
++from app.pipeline.structure import MusicRegion as _MusicRegion  # noqa: E402
+ 
+ _real_engine = _gs().segmentation_engine
+-for _engine in ("structure", "vad"):
+-    object.__setattr__(_gs(), "segmentation_engine", _engine)
++_real_margin = _gs().segmentation_talk_music_margin
++
++
++def _with(engine, margin, fn):
++    """Run `fn` with both settings pinned, then put them back."""
++    object.__setattr__(_gs(), "segmentation_engine", engine)
++    object.__setattr__(_gs(), "segmentation_talk_music_margin", margin)
+     try:
+-        res3 = asyncio.run(_NoShazam().run(si3))
++        return fn()
+     finally:
+         object.__setattr__(_gs(), "segmentation_engine", _real_engine)
++        object.__setattr__(_gs(), "segmentation_talk_music_margin", _real_margin)
++
++
++# The MARGIN is pinned as well as the engine. Pinning only the engine left the
++# `panns_status()` call one revert away from never executing offline again — the same
++# "a check that reads the setting under test measures the setting" trap the engine loop
++# was added to close. (/code-review, SPEC-0007.)
++for _engine, _margin in (("structure", 0.0), ("vad", 0.0), ("vad", 0.20)):
++    _tag = f"{_engine}/margin={_margin}"
++    res3 = _with(_engine, _margin, lambda: asyncio.run(_NoShazam().run(si3)))
+     seg = res3.data.get("segmentation")
+-    check(f"[{_engine}] the segmenting branch RECORDS its boundaries", isinstance(seg, dict),
++    check(f"[{_tag}] the segmenting branch RECORDS its boundaries", isinstance(seg, dict),
+           str(sorted(res3.data)))
+-    check(f"[{_engine}] the recorded segmentation names its engine and carries regions",
++    check(f"[{_tag}] the recorded segmentation names its engine and carries regions",
+           bool(seg) and seg.get("engine") and len(seg.get("regions") or []) >= 1, str(seg)[:160])
+-    check(f"[{_engine}] region counts agree with the metrics the stage reports",
++    check(f"[{_tag}] region counts agree with the metrics the stage reports",
+           bool(seg) and len(seg["regions"]) == res3.metrics.get("n_regions")
+           and len(seg["blocks"]) == res3.metrics.get("n_blocks"),
+           f"{len(seg['regions']) if seg else None}/{len(seg['blocks']) if seg else None} "
+           f"vs {res3.metrics.get('n_regions')}/{res3.metrics.get('n_blocks')}")
+     # A stage row that cannot say which discriminator ran cannot tell "judged everything and
+     # dropped none" from "the weights were never fetched on this worker".
+-    check(f"[{_engine}] the stage reports which discriminator ran",
++    check(f"[{_tag}] the stage reports which discriminator ran",
+           isinstance(res3.metrics.get("segmentation_discriminator"), str),
+           str(res3.metrics.get("segmentation_discriminator")))
++    # A healthy worker that simply had nothing to judge must NOT report a provisioning
++    # failure. `panns_status()` is process-global and says "not-loaded" until some run
++    # reaches the scorer; the 90 s tone has no talk run, so the raw string would claim
++    # the weights are missing on a machine where they are fine.
++    check(f"[{_tag}] a show with nothing to judge does not claim missing weights",
++          res3.metrics.get("segmentation_discriminator") != "not-loaded",
++          str(res3.metrics.get("segmentation_discriminator")))
++    check(f"[{_tag}] the structure chain and a disabled margin are DISTINGUISHABLE",
++          res3.metrics.get("segmentation_discriminator")
++          == ("n/a" if _engine == "structure" else
++              ("margin-0" if _margin == 0.0 else
++               res3.metrics.get("segmentation_discriminator"))),
++          str(res3.metrics.get("segmentation_discriminator")))
++
++print("1b. the vad branch's two downstream contracts")
++# Both are about what the branch HANDS ON, which no audio fixture can force: VAD on synthetic
++# tone yields exactly one region and never an empty list or a gap. So the segmenter is stubbed
++# and the STAGE is real.
++import app.pipeline.stages.music as _M  # noqa: E402
++
++_real_vmr = _M.vad_music_regions
++
++
++def _stub_regions(out):
++    def run():
++        _M.vad_music_regions = lambda *a, **k: list(out)
++        try:
++            return asyncio.run(_NoShazam().run(si3))
++        finally:
++            _M.vad_music_regions = _real_vmr
++    return _with("vad", 0.20, run)
++
++
++# (1) An empty region list is a VERDICT under `vad` - a show with no music at all. The
++# fallback that turns [] into one whole-file region is guarded on `stage_input.structure
++# is None`, which the vad branch never reads; `_analyze_structure` is best-effort and
++# returns None on any exception, so one librosa failure on a talk-only broadcast used to
++# relabel the WHOLE recording as music and sweep Shazam across pure speech.
++_empty = _stub_regions([])
++check("[vad] no music found stays NO music (not one whole-file region)",
++      _empty.metrics.get("n_regions") == 0, str(_empty.metrics.get("n_regions")))
++check("[vad] and the recorded segmentation agrees",
++      (_empty.data.get("segmentation") or {}).get("regions") == [],
++      str((_empty.data.get("segmentation") or {}).get("regions")))
++
++# (2) `islands = []` silently deleted the +0.6 term in `assign_boundary_confidence`, which
++# is what keeps two same-title tracks either side of a DJ break from being merged across it.
++_two = _stub_regions([_MusicRegion(0.0, 30.0), _MusicRegion(50.0, 90.0)])
++_isl = (_two.data.get("segmentation") or {}).get("islands")
++check("[vad] the gap between two music regions is handed on as an ISLAND",
++      bool(_isl) and any(abs(float(i["start"]) - 30.0) < 0.01 for i in _isl), str(_isl))
++check("[vad] n_islands is reported, not hardcoded to zero",
++      _two.metrics.get("n_islands") == len(_isl or []), str(_two.metrics.get("n_islands")))
+ 
+ print("2. connection-retry exponential backoff")
+ check("attempt 0 = base", _recognize_backoff_s(0, 0.7, 30.0) == 0.7)
+--- old/worker/app/pipeline/stages/music.py
++++ fix/worker/app/pipeline/stages/music.py
+@@ -24,8 +24,10 @@
+ from app.pipeline.host import pick_host
+ from app.pipeline.structure import (
+     detect_talk_islands,
++    panns_status,
+     refine_music_regions,
+     subtract_talk_islands,
++    talk_islands_from_regions,
+     vad_music_regions,
+ )
+ from app.pipeline.tracks import assign_boundary_confidence, build_tracks, segment_music_blocks
+@@ -296,10 +298,18 @@
+         asr_segments = (
+             (stage_input.upstream or {}).get(StageName.ASR_TRANSCRIPTION) or {}
+         ).get("segments") or []
++        # Read the engine ONCE. It selects three separate branches below and a stale repeat of
++        # the expression is how they could ever disagree about which engine ran.
++        _engine = (s.segmentation_engine or "structure").lower()
+         # Bound on BOTH branches: `metrics` is built unconditionally and reads it, and the
+         # version that set it only inside the `vad` branch is what made that branch raise.
+-        _seg_discriminator = "off"
+-        if (s.segmentation_engine or "").lower() == "vad":
++        # Three distinct values on purpose: "n/a" = the structure chain ran and the concept
++        # does not apply; "margin-0" = the vad branch ran with the discriminator disabled;
++        # anything else is `panns_status()`. Collapsing the first two into "off" would leave
++        # someone auditing a bad split unable to tell "look at detect_talk_islands" from
++        # "the margin got reverted".
++        _seg_discriminator = "n/a"
++        if _engine == "vad":
+             # Breaks the dependency cycle: this branch reads AUDIO ONLY. The `structure`
+             # branch below consults the ASR transcript, while `plan_chunks` decides what ASR
+             # sees from the structure map — a loop, and the reason an ASR-only change moved
+@@ -317,21 +327,44 @@
+             # "the model judged every run and dropped none" from "the weights were never
+             # fetched on this worker" — and the second is the likely state anywhere the model
+             # was not provisioned. A best-effort pass that cannot be seen goes unnoticed.
+-            from app.pipeline.structure import panns_status
+-            _seg_discriminator = (panns_status() if s.segmentation_talk_music_margin > 0
+-                                  else "off")
++            #
++            # `not-loaded` is translated, not passed through. `_PANNS["tried"]` only turns
++            # True once some run reaches the scorer, so with the margin ON this value means
++            # "no talk run survived `min_talk_s`, there was nothing to judge" — an all-music
++            # show, a short clip — and NOT "the weights are missing", which is what the raw
++            # string says and what a reader would act on. Reporting a provisioning failure
++            # that did not happen is worse than reporting nothing.
++            _seg_discriminator = "margin-0"
++            if s.segmentation_talk_music_margin > 0:
++                _st = panns_status()
++                _seg_discriminator = "nothing-to-judge" if _st == "not-loaded" else _st
+         else:
+             regions = refine_music_regions(stage_input.structure, asr_segments, s)
+-        if not regions and stage_input.structure is None:
++        if not regions and _engine != "vad" and stage_input.structure is None:
+             # No structure map (eval harness / direct tests): treat the file as one region.
++            # NOT for the `vad` engine, where an empty list is a VERDICT rather than a
++            # missing input: SPEC-0007 counter-example 4 is a show with no music at all, and
++            # `_analyze_structure` is best-effort (runner.py: "structure is advisory; never
++            # fail the job"), so one librosa exception on a talk-only broadcast would have
++            # relabelled the WHOLE recording as a single music region — every host segment
++            # inside a track span, re-tagged `sung_lyrics`, and a Shazam sweep over pure
++            # speech. The guard has to ask which branch produced `regions`, not whether a
++            # structure map happens to exist.
+             regions = [MusicRegion(0.0, round(len(samples) / _SAMPLE_RATE, 2))]
+ 
+         # ADR-0024/0025 L0: DJ talk is a hard boundary the energy split misses on FM rips.
+         # Detect it from the ASR text (cue lexicon) fused with the diarization HOST anchor
+         # (the dominant speaker), then subtract it from the regions — splitting [song A][DJ
+         # break][song B] and trimming intro/outro talk off the edges.
+-        if (s.segmentation_engine or "").lower() == "vad":
+-            islands = []  # VAD already excluded the talk; nothing to subtract
++        if _engine == "vad":
++            # NOT `[]`. `subtract_talk_islands` has nothing to do here — VAD already excluded
++            # the talk — but `assign_boundary_confidence` is the other consumer, and it adds
++            # +0.6 when an island ends on a track start. With an empty list that term can
++            # never fire, two same-title tracks either side of a DJ break score 0.3, and
++            # `fusion.MERGE_BELOW` merges them across the break. See
++            # `talk_islands_from_regions`.
++            islands = talk_islands_from_regions(
++                regions, len(samples) / _SAMPLE_RATE, s.music_talk_host_min_s)
+         else:
+             host_turns = _host_turns(stage_input.upstream)
+             islands = detect_talk_islands(asr_segments, s, host_turns)
+@@ -393,7 +426,7 @@
+                   "engine": "shazam",
+                   "segmentation": segmentation_payload(
+                       regions, blocks, islands,
+-                      engine=(s.segmentation_engine or "structure"))},
++                      engine=_engine)},
+             metrics=metrics,
+         )
+ 
+--- old/worker/app/pipeline/structure.py
++++ fix/worker/app/pipeline/structure.py
+@@ -5,10 +5,18 @@
+ on silence). The classic path is lightweight and dependency-free: numpy spectral features,
+ no torch (ADR-0011).
+ 
+-**That is no longer true of the whole module.** SPEC-0006 added `talk_is_music`, which loads
+-a 312 MB PANNs checkpoint through torch on CPU. It is reached ONLY when
+-`segmentation_talk_music_margin > 0`, which is off by default — but the header used to say
+-'NO torch' flatly, and a reader who trusted that would have been wrong.
++**That is no longer true of the whole module, and since SPEC-0007 it is not true of the
++DEFAULT path either.** SPEC-0006 added `talk_is_music`, which loads a 312 MB PANNs checkpoint
++through torch on CPU; it is reached when `segmentation_talk_music_margin > 0`, and that is now
++**0.20**, so torch loads on every job that uses the `vad` engine — which is the default. The
++header twice said otherwise (first 'NO torch' flatly, then 'off by default') and was twice
++wrong; this is the third correction and it names the hazard rather than the flag.
++
++**The hazard: CPU is a correctness requirement, not a performance choice.** Measured in this
++venv with `large-v3` resident on CUDA through CTranslate2, a CUDA torch op kills the process
++with exit code 127 (`Could not load symbol cudnnGetLibConfig`) and `except Exception` never
++runs. CPU torch in the same process is fine. That is why demucs is subprocessed and why this
++need not be — see `_panns`.
+ 
+ The speech/music discriminator rests on three classic, robust features (Scheirer & Slaney
+ '97 lineage):
+@@ -233,6 +241,40 @@
+         if host or _cue_score(" ".join(r["text"] for r in run)) >= settings.music_talk_cue_min:
+             islands.append({"start": round(start, 2), "end": round(end, 2)})
+     return islands
++
++
++def talk_islands_from_regions(regions, total_s: float, min_island_s: float = 0.0) -> list[dict]:
++    """The gaps BETWEEN music regions, in `detect_talk_islands`' shape — the `vad` engine's
++    islands.
++
++    The `vad` branch used to hand `islands = []` downstream, on the reasoning that VAD had
++    already excluded the talk so there was nothing left to subtract. That is true of
++    `subtract_talk_islands`, the only consumer it was thinking about, and false of the other one:
++    `assign_boundary_confidence` adds **+0.6** to a track's start when a talk island ends on it,
++    and with an empty list that term can never fire. Two consecutive tracks Shazam gives the SAME
++    title then score at most 0.3 — below `fusion.MERGE_BELOW` — so the read layer merges them and
++    stretches the first one's `end_sec` across the DJ break between them. Host speech inside that
++    break then sits inside a track span and `classify_block_type` can tag it `sung_lyrics`: the
++    host's words published as song lyrics, which is defect C2's exact shape. Found by
++    `/code-review` on the commit that made `vad` the default (SPEC-0007).
++
++    Under this engine the islands are not an inference at all — they are the complement of what
++    the segmenter decided, which is what `detect_talk_islands` spends an ASR transcript and a cue
++    lexicon trying to approximate. The complement also contains music slivers dropped for being
++    shorter than `min_music_s`; `min_island_s` is the floor that keeps those out, and it is the
++    same floor `detect_talk_islands` applies to a host-covered run.
++
++    Pure. Reads no ASR, so the §6 dependency cycle stays broken.
++    """
++    iv = sorted((float(r.start), float(r.end)) for r in regions)
++    out, prev = [], 0.0
++    for a, b in iv:
++        if a - prev >= max(min_island_s, 0.0) and a > prev:
++            out.append({"start": round(prev, 2), "end": round(a, 2)})
++        prev = max(prev, b)
++    if total_s - prev >= max(min_island_s, 0.0) and total_s > prev:
++        out.append({"start": round(prev, 2), "end": round(total_s, 2)})
++    return out
+ 
+ 
+ def subtract_talk_islands(regions, islands, min_block_s: float) -> list[MusicRegion]:
+@@ -633,9 +675,18 @@
+     §6 cycle — the claim that matters here — but it is no longer pure, and a caller that needs
+     purity must leave the margin at 0.0.
+ 
+-    Not adopted for scoring better. Measured against the owner's hand split of N175 it is
+-    roughly level with the chain (14/14 DJ breaks vs 13/14, 94.6% vs 97.1% agreement); the
+-    payoff is that everything downstream becomes reasonable-about. Pure.
++    ADOPTED 2026-09-14 (SPEC-0007) — the DEFAULT engine, with `talk_music_margin = 0.20`.
++    Not for scoring better on its own: without the discriminator it is roughly level with the
++    chain on N175 (14/14 DJ breaks vs 13/14, 94.6 % vs 97.1 % agreement) and clearly worse on
++    N176. The payoff is that everything downstream becomes reasonable-about, and the
++    discriminator is what made the precision safe enough to take it.
++
++    **Its `islands` matter downstream even though nothing is left to subtract.** See
++    `talk_islands_from_regions`: `assign_boundary_confidence` reads them too, and handing it an
++    empty list lets the read layer merge two tracks across a real DJ break.
++
++    NOT pure at the default margin — it stats two files, reads a label CSV and holds a 320 MB
++    model resident. Pure only at `talk_music_margin = 0.0`.
+     """
+     total = len(samples) / sr
+     talk = vad_talk_spans(samples, sr, merge_gap_s)

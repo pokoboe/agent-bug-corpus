@@ -1,0 +1,389 @@
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -596,6 +596,65 @@
+     check("F4 one song split in two does not contest itself",
+           not contested_identities(same), str(contested_identities(same)))
+ 
++    # --- regressions from the 2026-09-08 code review ----------------------------
++    # A show can be NAMED AFTER its host. "The John Peel Show" would otherwise gate John
++    # Peel out of his own archive: his name is fully covered by the title's tokens.
++    peel = cand("John Peel")
++    dropped_peel = gate_people([peel], show_name="The John Peel Show")[1]
++    check("a show named after someone still gates the plain name",
++          [r for _, r in dropped_peel] == ["show_name"], str(dropped_peel))
++    kept_peel, _ = gate_people([peel], show_name="The John Peel Show",
++                               host_names=["John Peel"])
++    check("...but never when that someone is the known host",
++          [p.name for p in kept_peel] == ["John Peel"], str(kept_peel))
++    peel_role = SimpleNamespace(name="John Peel", surface_forms=["John Peel"], role="host")
++    kept_role, _ = gate_people([peel_role], show_name="The John Peel Show")
++    check("...or when the extractor called them the host",
++          [p.name for p in kept_role] == ["John Peel"], str(kept_role))
++
++    # A SELF-TITLED album puts the act's own name into `tracks.album`, and the title pool is
++    # built from titles AND albums. Without subtracting the artists, the gate bins the
++    # musician it explicitly promises to keep.
++    pb = cand("Pierre Bastien")
++    self_titled = gate_people([pb], titles=["Pierre Bastien", "Mecanoid"],
++                              artists=["Pierre Bastien"])
++    check("a self-titled album does not bin its artist",
++          [p.name for p in self_titled[0]] == ["Pierre Bastien"], str(self_titled[1]))
++    check("...while a real title still gates",
++          [r for _, r in gate_people([cand("Mecanoid")], titles=["Mecanoid"],
++                                     artists=["Pierre Bastien"])[1]] == ["track_title"],
++          "a title with no artist collision must still be caught")
++
++    # `person_occurrences` must be word-BOUNDED: a short candidate otherwise collects hits
++    # from unrelated words and is then judged on evidence that never mentioned it.
++    short = cand("Ан")
++    occ_short = person_occurrences(
++        [short], [{"start": 0, "end": 3,
++                   "text": "Анна и Ким"}])
++    check("a short name does not match inside a longer word",
++          occ_short["ан"] == [], str(occ_short))
++
++    # `contested_identities` must look past the immediate index neighbour, and must not
++    # treat a NESTED span as abutting.
++    far = [
++        {"id": "a", "artist": "A", "start_sec": 0.0, "end_sec": 100.0, "match_windows": 1},
++        {"id": "b", "artist": "B", "start_sec": 10.0, "end_sec": 20.0, "match_windows": 9},
++        {"id": "c", "artist": "C", "start_sec": 99.9, "end_sec": 300.0, "match_windows": 5},
++    ]
++    far_bad = contested_identities(far)
++    check("a contest is found past an overlapping row", "a" in far_bad, str(sorted(far_bad)))
++    check("a NESTED span does not contest its container",
++          "b" not in far_bad and "c" not in far_bad, str(sorted(far_bad)))
++
++    # A sliver nested at the container's EDGE is the case a min(|a|,|b|) gap test called
++    # abutting. Only a span that starts where another ends is a contest.
++    nested = [
++        {"id": "big", "artist": "A", "start_sec": 0.0, "end_sec": 100.0, "match_windows": 1},
++        {"id": "tiny", "artist": "B", "start_sec": 0.2, "end_sec": 0.4, "match_windows": 5},
++    ]
++    check("a sliver inside another track's edge is not an abutting neighbour",
++          not contested_identities(nested), str(contested_identities(nested)))
++
+     if failures:
+         print(f"FAILED: {len(failures)} check(s): {failures}")
+         sys.exit(1)
+--- old/worker/app/pipeline/entities.py
++++ fix/worker/app/pipeline/entities.py
+@@ -282,13 +282,19 @@
+     `cap` defaults to True when the raw form cannot be located (Slavic inflection means the
+     stored name and the spoken form often differ), so an unknown never becomes a drop.
+     """
++    # Word-BOUNDED on both sides. A bare substring test lets «Ан» collect hits from «Анна»
++    # and «Ким» from «Кимберли», and those phantom hits then drive the two evidence rules —
++    # every one of them lower-case mid-word, so `lowercase` fires and a real person is
++    # dropped on mentions that never mentioned them.
+     prepared = []
+     for p in people:
+         forms = [p.name] + list(p.surface_forms or [])
++        keys = {k for k in (normalize_key(f) for f in forms) if k}
+         prepared.append((
+             normalize_key(p.name),
+-            {k for k in (normalize_key(f) for f in forms) if k},
+-            [re.compile(re.escape(f), re.IGNORECASE) for f in forms if f],
++            [re.compile(rf"(?<!\w){re.escape(k)}(?!\w)") for k in keys],
++            [re.compile(rf"(?<!\w){re.escape(f)}(?!\w)", re.IGNORECASE)
++             for f in forms if f],
+         ))
+     out: dict[str, list[dict]] = {key: [] for key, _, _ in prepared}
+     for seg in segments or ():
+@@ -297,8 +303,8 @@
+         if not text:
+             continue
+         mid = (float(seg.get("start") or 0.0) + float(seg.get("end") or 0.0)) / 2
+-        for key, forms, patterns in prepared:
+-            if not any(f in text for f in forms):
++        for key, key_pats, patterns in prepared:
++            if not any(pat.search(text) for pat in key_pats):
+                 continue
+             hits = [m.group(0) for pat in patterns for m in pat.finditer(raw)]
+             cap = True if not hits else any(h[:1].isupper() for h in hits)
+@@ -320,18 +326,26 @@
+ 
+ 
+ def gate_people(
+-    people, *, show_name: str = "", titles=(), music_spans=(), occurrences=None,
+-    inside_margin_s: float = _GATE_INSIDE_MARGIN_S,
++    people, *, show_name: str = "", titles=(), artists=(), host_names=(), music_spans=(),
++    occurrences=None, inside_margin_s: float = _GATE_INSIDE_MARGIN_S,
+ ):
+     """Split candidates into (kept, [(person, rule)]). Pure; order preserved.
+ 
+     Rules, each of which must be able to point at the evidence that justifies it:
+ 
+-    * `show_name` — the programme's own title is not a guest on the programme.
++    * `show_name` — the programme's own title is not a guest on the programme. It CAN be its
++      host, though: "The John Peel Show" would otherwise gate John Peel out of his own
++      archive. A candidate the extractor called the host, or one that matches a canonical
++      host, is exempt. That leaves a real hole — a host not yet in the canon on a show named
++      after them, whom the extractor did not label — and it is a hole, not a solution: there
++      is no textual difference between "the show's name" and "the person it is named after".
+     * `track_title` — a title or album on THIS recording's tracklist, compared by key and
+       by phonetic skeleton so a Cyrillic ASR rendering of a Latin title («Эмили» / *Emily*)
+       is recognised. Artists are deliberately NOT in this pool: an artist named in speech is
+-      a real person and belongs in D4's artist-mention path, not in the bin.
++      a real person and belongs in D4's artist-mention path, not in the bin. `artists` is
++      therefore SUBTRACTED from the pool — a self-titled album puts the act's own name in
++      `tracks.album`, and the first version of this rule would have binned Pierre Bastien
++      the moment a record of his was called *Pierre Bastien*.
+     * `sung` — every occurrence sits deep inside a song. The margin exists because the host
+       talks over intros and outros (defect C1), and those words are his, not the singer's.
+     * `lowercase` — the candidate is written in lower case EVERYWHERE it is said. A proper
+@@ -350,8 +364,11 @@
+     from app.pipeline.namefix import similarity
+ 
+     show_tokens = {t for t in normalize_key(show_name).split() if len(t) > 1}
+-    title_pool = [v for t in titles for v in _title_variants(t)]
+-    title_keys = {k for k in (normalize_key(t) for t in title_pool) if k}
++    artist_keys = {k for k in (normalize_key(a) for a in artists) if k}
++    host_keys = {k for k in (normalize_key(h) for h in host_names) if k}
++    title_pool = [v for t in titles for v in _title_variants(t)
++                  if normalize_key(v) not in artist_keys]
++    title_keys = {k for k in (normalize_key(t) for t in title_pool) if k} - artist_keys
+     spans = [(float(a), float(b)) for a, b in music_spans]
+     occ = occurrences or {}
+ 
+@@ -359,9 +376,10 @@
+     for p in people:
+         key = normalize_key(p.name)
+         rule = None
++        is_host = getattr(p, "role", None) == "host" or key in host_keys
+         if not key:
+             rule = "empty"
+-        elif show_tokens and _covered_by(key, show_tokens):
++        elif show_tokens and not is_host and _covered_by(key, show_tokens):
+             rule = "show_name"
+         elif key in title_keys or any(
+             similarity(p.name, t) >= _GATE_TITLE_SIM for t in title_pool
+@@ -422,21 +440,25 @@
+     rows.sort(key=lambda t: float(t["start_sec"]))
+     out: set[str] = set()
+     for i, t in enumerate(rows):
+-        for j in (i - 1, i + 1):
+-            if not (0 <= j < len(rows)):
++        # EVERY other row, not just the two index neighbours: `refine_boundaries` rewrites
++        # spans after tiling and nothing enforces disjointness, so an overlapping row can sit
++        # between two that genuinely share a boundary and hide the contest.
++        for j, n in enumerate(rows):
++            if j == i:
+                 continue
+-            n = rows[j]
+-            touches = min(
+-                abs(float(t["end_sec"]) - float(n["start_sec"])),
+-                abs(float(n["end_sec"]) - float(t["start_sec"])),
+-            ) <= _CANON_ABUT_S
++            ts, te = float(t["start_sec"]), float(t["end_sec"])
++            ns, ne = float(n["start_sec"]), float(n["end_sec"])
++            # A signed gap, not min(|a|, |b|): the old form called a span NESTED inside
++            # another "abutting" whenever the inner one started near the outer one's edge.
++            gap = max(ts, ns) - min(te, ne)
++            nested = (ts <= ns and ne <= te) or (ns <= ts and te <= ne)
++            touches = not nested and abs(gap) <= _CANON_ABUT_S
+             if not touches or normalize_key(t["artist"]) == normalize_key(n["artist"]):
+                 continue
+             mine, theirs = t.get("match_windows"), n.get("match_windows")
+             if mine is None or theirs is None:
+                 continue
+-            my_len = float(t["end_sec"]) - float(t["start_sec"])
+-            their_len = float(n["end_sec"]) - float(n["start_sec"])
++            my_len, their_len = te - ts, ne - ns
+             # More probes wins. On EQUAL probes the shorter span loses, because that is what
+             # the defect looks like: a song's opening seconds fingerprint as another record
+             # (confirmed on the owner's own hand-cut block — *Jah levi* at offset 5 s of
+--- old/worker/app/pipeline/runner.py
++++ fix/worker/app/pipeline/runner.py
+@@ -564,10 +564,20 @@
+             (float(t["start_sec"]), float(t["end_sec"])) for t in tracks_now
+             if t.get("start_sec") is not None and t.get("end_sec") is not None
+         ]
++        # One trigram lookup per candidate, done ONCE and reused by the person loop below -
++        # it used to run there and only there, so the gate could not see that a candidate is a
++        # known host. That matters because a show can be named after its host, and `show_name`
++        # would otherwise gate that host out of his own archive.
++        host_matches = {p.name: repo.match_hosts_by_name(p.name) for p in cand.people}
+         gated_people, gate_dropped = gate_people(
+             cand.people,
+             show_name=repo.get_recording_title(rid),
+             titles=gate_titles,
++            artists=[t["artist"] for t in tracks_now if t.get("artist")],
++            host_names=[
++                (m[0].get("name") or "") for m in host_matches.values()
++                if m and float(m[0].get("sim") or 0) >= s.entity_person_sim_threshold
++            ],
+             music_spans=gate_spans,
+             occurrences=person_occurrences(cand.people, repo.get_transcript_spans(rid)),
+         )
+@@ -576,7 +586,7 @@
+             counts[f"gated_{_rule}"] = counts.get(f"gated_{_rule}", 0) + 1
+ 
+         for person in gated_people:
+-            matches = repo.match_hosts_by_name(person.name)
++            matches = host_matches.get(person.name) or []
+             best = matches[0] if matches else None
+             best_sim = float(best.get("sim") or 0) if best else None
+             host_id = (
+@@ -599,7 +609,7 @@
+ 
+         track_keys = {
+             (normalize_key(t.get("artist") or ""), normalize_key(t.get("title") or ""))
+-            for t in repo.get_tracks(rid)
++            for t in tracks_now
+         }
+         for m in cand.music:
+             if (normalize_key(m.artist), normalize_key(m.title)) in track_keys:
+@@ -610,23 +620,30 @@
+         counts["artists_linked"] = 0
+         counts["artists_created"] = 0
+         counts["artists_uncanonised"] = 0
+-        # F4: a track whose identity is contested by a better-corroborated abutting neighbour
+-        # may still LINK to an artist that already exists, but must not MINT a new one — one
+-        # bad probe otherwise leaves a permanent node in a public archive. Narrowest possible
+-        # point: the track row keeps its name either way.
+-        contested = contested_identities(repo.tracks_missing_artist(rid))
++        # F4: a track whose identity is contested by a better-corroborated abutting
++        # neighbour does not become a canonical artist. Narrowest possible point - the
++        # track row keeps its name either way.
++        #
++        # Scored against the WHOLE tracklist, not just the unlinked rows: after the retro
++        # cleanup a contested track is unlinked while its better-backed neighbour is still
++        # linked, so `tracks_missing_artist` alone leaves the contested row with no
++        # neighbour, no contest, and the phantom is re-minted on the next run.
++        #
++        # Skipped per TRACK, not per slug: an artist with three tracks, one contested, is
++        # still a real act and the other two must link.
++        contested = contested_identities(tracks_now)
+         by_artist: dict[str, list[str]] = {}
+         artist_surface: dict[str, str] = {}
+-        no_create: set[str] = set()
+         for t in repo.tracks_missing_artist(rid):
+             surface = (t.get("artist") or "").strip()
+             slug = slugify(surface)
+             if not slug:
+                 continue
++            if str(t.get("id")) in contested:
++                counts["artists_uncanonised"] += 1
++                continue
+             artist_surface.setdefault(slug, surface)
+             by_artist.setdefault(slug, []).append(t["id"])
+-            if str(t.get("id")) in contested:
+-                no_create.add(slug)
+         for slug, track_ids in by_artist.items():
+             surface = artist_surface[slug]
+             artist = repo.find_artist_by_slug(slug)
+@@ -635,11 +652,6 @@
+                 best = matches[0] if matches else None
+                 if best and float(best.get("sim") or 0) >= s.entity_artist_sim_threshold:
+                     artist = best
+-                elif slug in no_create:
+-                    # Contested and unknown to the canon: leave the track's artist_id NULL.
+-                    # The name still shows on the tracklist; it just does not become an entity.
+-                    counts["artists_uncanonised"] += 1
+-                    continue
+                 else:
+                     artist = repo.create_artist(surface, slug)
+                     counts["artists_created"] += 1
+--- old/worker/app/pipeline/tracks.py
++++ fix/worker/app/pipeline/tracks.py
+@@ -197,6 +197,11 @@
+     return blocks
+ 
+ 
++# NOT CALLED BY THE PIPELINE either — same as the voting helpers below. ADR-0025 persists
++# rows RAW, "without the destructive cross-region merge_adjacent_tracks", so the live path is
++# build_tracks -> dedup_tracks + assign_region_tracks and this never runs. The code review of
++# 2026-09-08 caught a commit message of mine claiming its n_windows sum mattered "to anything
++# downstream": there is no downstream. Kept as the read-layer merge ADR-0025 describes.
+ def merge_adjacent_tracks(tracks: list[dict]) -> list[dict]:
+     """Merge consecutive RECOGNIZED tracks that share a title — one song the energy-split cut
+     across blocks (a quiet mid-song passage looked like a gap). Distinct unmatched songs are
+@@ -435,7 +440,7 @@
+ 
+ 
+ def build_tracks(
+-    matches: list[dict], blocks: list[SongBlock] | None, samples, sr: int, settings
++    matches: list[WindowMatch], blocks: list[SongBlock] | None, samples, sr: int, settings
+ ) -> list[dict]:
+     """The recording's tracklist: recognized runs tiled across the per-song blocks (accurate
+     spans) + unrecognized-block placeholders. Falls back to the old window-span + energy-snap
+--- old/worker/app/pipeline/types.py
++++ fix/worker/app/pipeline/types.py
+@@ -36,7 +36,7 @@
+   persistence edge.
+ """
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ 
+ @dataclass(frozen=True)
+@@ -98,7 +98,13 @@
+     artist: str | None = None
+     album: str | None = None
+     isrc: str | None = None
+-    raw: dict | None = None
++    # Excluded from __eq__/__hash__: `frozen=True` generates a hash over every field, and
++    # a dict field makes that hash raise. `MusicRegion` and `SongBlock` in this module ARE
++    # hashable, so a `set(matches)` or a match used as a dict key would work in tests
++    # (raw=None) and blow up in production on exactly the windows that recognised
++    # something. Two matches of the same span and identity are the same match; Shazam's
++    # payload is baggage, not identity.
++    raw: dict | None = field(default=None, compare=False)
+ 
+     def as_dict(self) -> dict:
+         """The stage persists matches on its row (`StageOutput.data`), which is the DTO edge
+--- old/worker/app/repositories/entities_repo.py
++++ fix/worker/app/repositories/entities_repo.py
+@@ -208,15 +208,28 @@
+     def get_transcript_spans(self, recording_id: str) -> list[dict]:
+         """Narrow read (never `select *` on transcripts — the hook blocks it and the JSON
+         columns are context bombs): just where each line sits and what it says."""
+-        rows = (
+-            self._client.table("transcripts")
+-            .select("start_sec, end_sec, content")
+-            .eq("recording_id", recording_id)
+-            .order("start_sec")
+-            .execute()
+-            .data
+-            or []
+-        )
++        # PAGED. PostgREST silently truncates at `db-max-rows` (1000 on Supabase), and a
++        # long show has thousands of segments - the person gate would then see only the first
++        # ~35 minutes and drop real people on partial evidence (`sung` and `lowercase` both
++        # quantify over ALL hits). `images.py` and `resynthesize.py` already page for exactly
++        # this reason; this reader did not.
++        rows: list[dict] = []
++        page = 0
++        while True:
++            batch = (
++                self._client.table("transcripts")
++                .select("start_sec, end_sec, content")
++                .eq("recording_id", recording_id)
++                .order("start_sec")
++                .range(page * 1000, page * 1000 + 999)
++                .execute()
++                .data
++                or []
++            )
++            rows.extend(batch)
++            if len(batch) < 1000:
++                break
++            page += 1
+         return [
+             {"start": float(r["start_sec"]),
+              "end": float(r.get("end_sec") or r["start_sec"]),
+@@ -248,6 +261,12 @@
+             .data
+         )
+         row = rows[0] if rows else None
++        # A moderator's rejection has to survive the next run. Returning a `rejected` row here
++        # let the artists pass re-link the phantom the F4 cleanup had just unlinked - the
++        # "dismissed suggestion comes back on every enrichment run" failure this repo already
++        # paid for once, in a different table.
++        if row and row.get("status") == "rejected":
++            return None
+         if row and row.get("status") == "merged" and row.get("merged_into_id"):
+             target = (
+                 self._client.table("artists")

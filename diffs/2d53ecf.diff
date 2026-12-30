@@ -1,0 +1,239 @@
+--- old/backend/app/repositories/public_repo.py
++++ fix/backend/app/repositories/public_repo.py
+@@ -94,9 +94,24 @@
+             b["no_speech_prob"] = round(max(nsps), 4)
+ 
+ 
++def _embed_active(row: dict, key: str) -> bool:
++    """True when the embedded canon row (`artists` / `hosts`) is active — i.e. linkable.
++
++    `/artists/:slug` resolves through `public_artists` (`where status='active'`) and
++    `/hosts/:slug` through the same rule, so a merged or rejected row still HAS a slug and that
++    slug is a 404. Fails CLOSED: a row whose `status` was not selected is not active, because a
++    missing embed column is exactly how E5 arrived — `hosts(name,slug)` never fetched it.
++
++    E5 was first fixed only in the ANCHOR path (`entity_anchors._entity_index`), which left the
++    tracklist and the people array beside it still handing out dead slugs from the same rows.
++    One helper now, used by every call site, so the next one cannot drift.
++    """
++    return (row.get(key) or {}).get("status") == "active"
++
++
+ def _am_active(am: dict) -> bool:
+     """True when the mention's linked artists-canon row is active (usable link)."""
+-    return (am.get("artists") or {}).get("status") == "active"
++    return _embed_active(am, "artists")
+ 
+ 
+ def _track_artist_confirmed(track: dict) -> bool:
+@@ -142,7 +157,10 @@
+     merged, dropped = apply_track_overrides(merged, row.get("track_overrides") or [])
+     tracks = []
+     for t in merged:
+-        t["artist_slug"] = (t.get("artists") or {}).get("slug")
++        # E5: a rejected canon row keeps its slug and `/artists/:slug` 404s. The three
++        # rejected rows on this archive are F1/F4's false tracks, so the mechanism is live.
++        t["artist_slug"] = ((t.get("artists") or {}).get("slug")
++                            if _embed_active(t, "artists") else None)
+         if not editor:
+             # The SAME editor-only signals the reading pass strips below. They were gated
+             # there ("boundary_confidence derives from PUBLIC track rows") and then shipped
+@@ -215,6 +233,14 @@
+             for _a in _b.get("anchors") or []:
+                 _a.pop("confidence", None)
+                 _a.pop("musician", None)
++                # ADR-0044 requires the public anchor be NARROW — "position, display name,
++                # kind, and the canonical link". `artist_slug` IS that link and stays; the
++                # internal identifiers are not and serve no public purpose.
++                # `DATA-MODEL-v3.md` said of `recording_people.artist_id` "Editor payload only
++                # (anchors); never projected publicly" while the payload shipped it, so the
++                # doc and the code disagreed — this is the side that was right.
++                _a.pop("mbid", None)
++                _a.pop("artist_id", None)
+     return RecordingDetail(
+         recording=Recording.model_validate(row),
+         reading=[ReadingBlock.model_validate(b) for b in reading_blocks],
+@@ -237,9 +263,14 @@
+         people=[
+             PersonMention(
+                 id=p["id"], name=p["name"], role=p.get("role"),
+-                host_id=p.get("host_id"), status=p["status"],
+-                host_name=(p.get("hosts") or {}).get("name"),
+-                host_slug=(p.get("hosts") or {}).get("slug"),
++                # E5, the same rule the artist_mentions block below already applied:
++                # `hosts.status` allows merged/rejected and those slugs are dead links.
++                host_id=p.get("host_id") if _embed_active(p, "hosts") else None,
++                status=p["status"],
++                host_name=(p.get("hosts") or {}).get("name")
++                if _embed_active(p, "hosts") else None,
++                host_slug=(p.get("hosts") or {}).get("slug")
++                if _embed_active(p, "hosts") else None,
+                 confidence=p.get("confidence") if editor else None,
+             )
+             for p in row.get("recording_people", [])
+--- old/tooling/verify_editor_gating_unit.py
++++ fix/tooling/verify_editor_gating_unit.py
+@@ -9,6 +9,7 @@
+ Run:  PYTHONPATH="backend;." backend/venv/Scripts/python tooling/verify_editor_gating_unit.py
+ """
+ 
++import re
+ import sys
+ from pathlib import Path
+ from uuid import uuid4
+@@ -28,6 +29,7 @@
+ 
+ 
+ REC_ID, TRACK_ID, ARTIST_ID = str(uuid4()), str(uuid4()), str(uuid4())
++MBID, TRACK2_ID = str(uuid4()), str(uuid4())
+ 
+ _ROW = {
+     "id": REC_ID,
+@@ -65,8 +67,19 @@
+         # assertion that anon carries NO artist anchor passes because nothing could match.
+         {"id": TRACK_ID, "recording_id": REC_ID, "start_sec": 10.0, "end_sec": 40.0,
+          "artist": "MC5", "title": "Tutti-Frutti", "confidence": 0.9,
+-         "boundary_confidence": 0.9, "artists": {"slug": "mc5"},
++         # `status` is required or E5's fail-closed guard strips the link and every
++         # assertion below passes on a link-dead anchor. Production selects
++         # `tracks(*,artists(slug,status))`; a fixture without it models a shape that
++         # cannot occur — the same drift this suite's sibling was fixed for in 3355ce4.
++         "boundary_confidence": 0.9, "artists": {"slug": "mc5", "status": "active"},
+          "artist_id": ARTIST_ID,
++         "created_at": "2026-07-02T00:00:00Z"},
++        # E5 on the TRACKLIST: a REJECTED canon row keeps its slug (F1/F4's false tracks are
++        # exactly this shape on the real archive) and `/artists/:slug` 404s.
++        {"id": TRACK2_ID, "recording_id": REC_ID, "start_sec": 40.0, "end_sec": 70.0,
++         "artist": "Kohei Tanaka", "title": "Ghost", "confidence": 0.3,
++         "boundary_confidence": 0.3, "artist_id": str(uuid4()),
++         "artists": {"slug": "kohei-tanaka", "status": "rejected"},
+          "created_at": "2026-07-02T00:00:00Z"},
+     ],
+     "track_overrides": [],
+@@ -85,10 +98,24 @@
+         # and the raw surface, and neither should ever see the machine's confidence.
+         # `is_musician` is GLiNER's zero-shot guess and rides the anchor for the popover's
+         # ordering — set it, or "anon carries no musician hint" passes on a False default.
++        # The canon link is what makes the anon NARROWING falsifiable: without an active
++        # `artists` embed the anchor carries no mbid/artist_id and "anon carries no internal
++        # identifier" passes on a payload where none could exist.
+         {"id": str(uuid4()), "name": "Ed Sanders", "role": "mentioned",
+          "host_id": None, "status": "confirmed", "source": "extraction",
+-         "confidence": 0.91, "is_musician": True,
++         "confidence": 0.91, "is_musician": True, "artist_id": ARTIST_ID,
++         "artists": {"slug": "the-fugs", "mbid": MBID, "status": "active"},
+          "surface_forms": ["Эд Сандерс"], "hosts": None},
++        # E5 on the PEOPLE array (not the anchor): a host row later MERGED still has a slug,
++        # and `/hosts/:slug` resolves through an active-only view — so it is a 404.
++        {"id": str(uuid4()), "name": "Merged Host", "role": "host",
++         "host_id": str(uuid4()), "status": "confirmed", "source": "extraction",
++         "confidence": 0.95, "surface_forms": ["Merged Host"],
++         "hosts": {"name": "Merged Host", "slug": "merged-host", "status": "merged"}},
++        {"id": str(uuid4()), "name": "Live Host", "role": "host",
++         "host_id": str(uuid4()), "status": "confirmed", "source": "extraction",
++         "confidence": 0.95, "surface_forms": ["Live Host"],
++         "hosts": {"name": "Live Host", "slug": "live-host", "status": "active"}},
+         # An UNCONFIRMED voiceprint-derived host association: the GDPR Art. 9 leak of
+         # 2026-09-03. It must not anchor for anon under the new gate either.
+         {"id": str(uuid4()), "name": "Secret Host", "role": "host",
+@@ -142,13 +169,38 @@
+ # So the select string itself is the thing under test. Not elegant — it IS the contract.
+ from app.repositories.public_repo import _DETAIL_SELECT  # noqa: E402
+ 
+-for _embed, _why in (
+-    ("tracks(*,artists(slug,status))", "track-artist anchor slug"),
+-    ("hosts(name,slug,status)", "person anchor host slug"),
+-    ("artists(slug,mbid,status)", "person -> artists canon link"),
+-    ("artists(name,slug,status,mbid)", "artist-mention canon link"),
++
++# Assert SET MEMBERSHIP of the columns, not a literal substring. PostgREST treats
++# `artists(status,slug)` as identical to `artists(slug,status)`, and this project's own
++# token-economy rule pushes toward replacing `tracks(*)` with an explicit column list — a
++# substring check would go RED on both while still proving nothing about an embed it does
++# not spell out. What must not happen is a column DISAPPEARING, so that is what is checked.
++def _embed_cols(select: str, embed: str) -> set[str]:
++    """The column set inside `embed(...)` in a PostgREST select string."""
++    i = select.find(embed + "(")
++    if i < 0:
++        return set()
++    depth, j = 0, i + len(embed)
++    for j in range(i + len(embed), len(select)):
++        if select[j] == "(":
++            depth += 1
++        elif select[j] == ")":
++            depth -= 1
++            if depth == 0:
++                break
++    inner = select[i + len(embed) + 1:j]
++    return {c.strip() for c in re.split(r",(?![^(]*\))", inner) if c.strip()}
++
++
++for _embed, _need, _why in (
++    ("hosts", "status", "person anchor host slug (E5 guard reads it)"),
++    ("artists", "status", "canon-row liveness (E5 guard reads it)"),
+ ):
+-    check(f"select declares {_embed} — {_why}", _embed in _DETAIL_SELECT)
++    _cols = _embed_cols(_DETAIL_SELECT, _embed)
++    check(f"select fetches {_embed}.{_need} — {_why}", _need in _cols, f"got {sorted(_cols)}")
++check("the tracks embed fetches its artists' status",
++      "status" in _embed_cols(_DETAIL_SELECT[_DETAIL_SELECT.find("tracks("):], "artists"),
++      _DETAIL_SELECT[:80])
+ 
+ print("== anon payload (editor=False; transcripts empty as RLS serves them) ==")
+ anon = _detail(editor=False, transcripts=[])
+@@ -204,9 +256,16 @@
+ #
+ # The EDITOR half is what makes the ANON half falsifiable — without it this pair would pass
+ # on a fixture where no artist anchor was possible at all.
++_ed_artist = [a for a in ed_anchors if a.kind == "artist"]
+ check("editor DOES get the track-artist anchor",
+-      any(a.kind == "artist" and a.display == "MC5" for a in ed_anchors),
++      any(a.display == "MC5" for a in _ed_artist),
+       str([(a.kind, a.display) for a in ed_anchors]))
++# SPEC-0004's editor counter-example: an ACTIVE canon row must still LINK. Asserting only
++# kind/display let the guard be inverted with the suite still green, because the fixture
++# carried no `status` and every anchor was link-dead anyway.
++check("editor track-artist anchor LINKS (active canon row)",
++      all(a.slug == "mc5" and a.canonical_id for a in _ed_artist),
++      str([(a.display, a.slug, a.canonical_id) for a in _ed_artist]))
+ check("editor sees it as UNVERIFIED - nobody confirmed Shazam",
+       all(not a.verified for a in ed_anchors if a.kind == "artist"),
+       str([(a.display, a.verified) for a in ed_anchors if a.kind == "artist"]))
+@@ -242,6 +301,37 @@
+       not any((a.display or "") == "Secret Host" for a in ed_anchors),
+       str([a.display for a in ed_anchors]))
+ 
++print("== E5 beyond the anchor: the arrays must not hand out dead slugs either ==")
++# Three mutations survived the first version of this suite — un-guarding the tracklist slug,
++# un-guarding host_slug, and dropping the anon identifier strip — because the fixture could
++# not express a merged host, a rejected track artist, or a linked confirmed person.
++_by_name = {p.name: p for p in ed.people}
++check("a MERGED host contributes no slug, name or host_id",
++      _by_name["Merged Host"].host_slug is None
++      and _by_name["Merged Host"].host_name is None
++      and _by_name["Merged Host"].host_id is None, str(_by_name["Merged Host"]))
++check("an ACTIVE host still does (the case this must not break)",
++      _by_name["Live Host"].host_slug == "live-host"
++      and _by_name["Live Host"].host_id, str(_by_name["Live Host"]))
++_tr = {t.title: t for t in ed.tracks}
++check("a REJECTED canon row contributes no artist_slug to the tracklist",
++      _tr["Ghost"].artist_slug is None, str(_tr["Ghost"]))
++check("an ACTIVE one still does",
++      _tr["Tutti-Frutti"].artist_slug == "mc5", str(_tr["Tutti-Frutti"]))
++
++# ADR-0044: the public anchor is "position, display name, kind, and the canonical link" —
++# `artist_slug` IS that link; `mbid` and `artist_id` are internal ids with no public use, and
++# DATA-MODEL-v3.md already claimed they were never projected publicly while they were.
++_anon_ed = [a for a in anon_anchors if a.display == "Ed Sanders"]
++check("the anon anchor still carries its canonical LINK",
++      _anon_ed and _anon_ed[0].artist_slug == "the-fugs", str(_anon_ed))
++check("the anon anchor carries NO internal identifier (mbid / artist_id)",
++      all(a.mbid is None and a.artist_id is None for a in anon_anchors),
++      str([(a.display, a.mbid, a.artist_id) for a in anon_anchors]))
++check("the EDITOR anchor still has them (this is a narrowing, not a deletion)",
++      any(a.display == "Ed Sanders" and a.mbid and a.artist_id for a in ed_anchors),
++      str([(a.display, a.mbid, a.artist_id) for a in ed_anchors]))
++
+ print()
+ if FAILURES:
+     print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

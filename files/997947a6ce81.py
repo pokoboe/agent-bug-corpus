@@ -1,0 +1,189 @@
+"""Offline unit checks for ADR-0040 name recovery (worker/app/pipeline/namefix.py).
+
+Pure — no DB, no network. Run in the worker venv:
+  $env:PYTHONPATH='worker;.'; worker/venv/Scripts/python tooling/verify_namefix_unit.py
+"""
+
+import sys
+
+from app.pipeline.namefix import (
+    MIN_SCORE,
+    propose_name_fixes,
+    similarity,
+    skeleton,
+    transliterate,
+)
+from app.pipeline.namefix_apply import _with_confirmed_overrides
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+checks = 0
+
+
+def ok(cond: bool, label: str) -> None:
+    global checks
+    assert cond, f"FAIL: {label}"
+    checks += 1
+    print(f"  ok: {label}")
+
+
+# --- 1. the real garbled forms from REC-0496f4db must beat the threshold ------------
+TRUE_PAIRS = [
+    ("Пичес", "Peaches"), ("Фадерфакер", "Fatherfucker"),
+    ("Томстаун Бэйби", "Tombstone, Baby"), ("Префьюз 73", "Prefuse 73"),
+    ("Бьёрк", "Björk"), ("Оуму Сангаре", "Oumou Sangaré"),
+    ("Кула Шейкер", "Kula Shaker"),
+]
+worst = min(similarity(ru, latin) for ru, latin in TRUE_PAIRS)
+ok(worst >= MIN_SCORE, f"every real ASR-garbled pair scores >= {MIN_SCORE} (worst {worst:.3f})")
+
+# --- 2. unrelated names must stay well below ---------------------------------------
+FALSE_PAIRS = [
+    ("Пичес", "Oumou Sangaré"), ("Пичес", "Sparky D"), ("Пичес", "Prefab Sprout"),
+    ("Фадерфакер", "Tombstone, Baby"), ("Бьёрк", "Peaches"),
+    ("Хеллфайр", "Peaches"), ("Морна", "Oumou Sangaré"),
+]
+best_false = max(similarity(ru, latin) for ru, latin in FALSE_PAIRS)
+ok(best_false < MIN_SCORE, f"no unrelated pair reaches the threshold (best {best_false:.3f})")
+ok(best_false < worst - 0.15, "true/false bands stay separated by a wide margin")
+
+# --- 3. helpers ---------------------------------------------------------------------
+ok(transliterate("Бьёрк") == "berk" and skeleton("Пичес") == skeleton("Peaches"),
+   "transliteration + skeleton fold the alphabets together")
+ok(similarity("Ди", "D") == 0.0, "too-short tokens never match (min skeleton length)")
+
+# --- 4. end-to-end on the real sentence ---------------------------------------------
+TEXT = ("И начнёт наша старая подруга, имеющая кличку Пичес, канадская девушка, "
+        "выпустила второй альбом, называется альбом «Фадерфакер». "
+        "С ним мы послушаем песню «Томстаун Бэйби».")
+blocks = [{"t": 20.0, "end": 46.0, "kind": "speech", "segment_type": "host_speech",
+           "text": TEXT}]
+tracks = [{"start_sec": 46.0, "end_sec": 262.0, "artist": "Peaches",
+           "title": "Tombstone, Baby", "album": "Fatherfucker"}]
+props = propose_name_fixes(blocks, tracks)
+ok(len(props) == 1, "the announcement block yields one proposal")
+fixed = props[0].text
+ok("Peaches" in fixed and "Fatherfucker" in fixed and "Tombstone, Baby" in fixed,
+   "artist, album and title are all recovered from the recording's own tracklist")
+ok("Пичес" not in fixed and "Фадерфакер" not in fixed and "Томстаун" not in fixed,
+   "the garbled forms are gone from the proposed text")
+ok(all(f.source == "track" for f in props[0].fixes),
+   "matches are credited to the tracklist (source A)")
+ok("канадская девушка" in fixed and "старая подруга" in fixed,
+   "ordinary prose is untouched — only name-shaped spans are replaced")
+
+# --- 5. hard negatives ---------------------------------------------------------------
+far = propose_name_fixes(
+    [{"t": 4000.0, "end": 4030.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "И тут на сцену вышел Пичес."}],
+    tracks,  # the Peaches track plays at 46s — an hour away
+)
+ok(far == [], "a name far from the track is NOT corrected (proximity is required)")
+
+lyrics = propose_name_fixes(
+    [{"t": 20.0, "end": 46.0, "kind": "speech", "segment_type": "sung_lyrics",
+      "text": "Пичес, Пичес, Фадерфакер"}], tracks)
+ok(lyrics == [], "lyrics blocks are never rewritten (announcements only)")
+
+lower = propose_name_fixes(
+    [{"t": 20.0, "end": 46.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "это просто песочные часы и печенье"}], tracks)
+ok(lower == [], "lowercase prose is never matched")
+
+# --- 6. source B: the canon rescues a name with no track nearby ----------------------
+canon = propose_name_fixes(
+    [{"t": 4000.0, "end": 4030.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "Дальше у нас Кула Шейкер."}],
+    tracks, canon_names=["Kula Shaker", "Peaches", "Oumou Sangaré"],
+)
+ok(len(canon) == 1 and "Kula Shaker" in canon[0].text
+   and canon[0].fixes[0].source == "canon",
+   "the artists canon recovers a name with no track nearby (source B)")
+
+# --- 7. the two REAL false positives from REC-0496f4db must stay rejected ------------
+# "Лори" (Laurie Anderson) matched Lou Reed at 0.89 and "Верде" (Cape Verde, a place)
+# matched Weirdos at 0.91 — single-word fragments finding a lookalike in the big canon.
+fp_canon = propose_name_fixes(
+    [{"t": 700.0, "end": 760.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "Тут была Лори, а потом Кабо Верде и острова."}],
+    [], canon_names=["Lou Reed", "Weirdos", "Cape Verde", "Peaches"],
+)
+ok(fp_canon == [], "single-word fragments never match the canon (the two real FPs)")
+
+still_works = propose_name_fixes(
+    [{"t": 700.0, "end": 760.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "Дальше играет Лори Андерсон."}],
+    [], canon_names=["Laurie Anderson", "Lou Reed"],
+)
+ok(len(still_works) == 1 and "Laurie Anderson" in still_works[0].text,
+   "…while a full two-word name still resolves against the canon")
+
+# --- 8. a glued one-letter preposition is not swallowed ------------------------------
+glued = propose_name_fixes(
+    [{"t": 1200.0, "end": 1230.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "Уму Сангаре с новым альбомом."}],
+    [{"start_sec": 1240.0, "end_sec": 1400.0, "artist": "Oumou Sangaré",
+      "title": "Yala", "album": "Oumou"}],
+)
+ok(len(glued) == 1 and "Oumou Sangaré с новым альбомом" in glued[0].text,
+   "the trailing preposition survives the replacement")
+
+# --- 9. a CONFIRMED track_override folds onto the stale raw track (REC-0496f4db) ----
+# The raw `tracks` row keeps Shazam's identity forever (overrides live in a separate
+# table, applied only at read time) — namefix must see the CORRECTED identity, or a
+# human fix stays invisible to every other mention of that same artist nearby.
+raw = [{"start_sec": 1269.0, "end_sec": 1346.0, "artist": "Sparky D",
+        "title": "Never Ran, Never Will (Acapella Vocal)", "album": "This Is Sparky D's World"}]
+overrides = [{"start_sec": 1269.0, "end_sec": 1346.0, "artist": "Prefuse 73",
+              "title": "The End of Biters - International", "album": "One Word Extinguisher",
+              "status": "confirmed"}]
+merged = _with_confirmed_overrides(raw, overrides)
+ok(merged[0]["artist"] == "Prefuse 73", "a confirmed override replaces the stale Shazam artist")
+ok(raw[0]["artist"] == "Sparky D", "the raw track list passed in is never mutated")
+
+# a PROPOSED (not yet confirmed) override must NOT be used as evidence — a human hasn't
+# vouched for it yet, so trusting it here would let one unverified guess launder another.
+proposed_only = _with_confirmed_overrides(raw, [{**overrides[0], "status": "proposed"}])
+ok(proposed_only[0]["artist"] == "Sparky D", "an unconfirmed proposal is not folded in")
+
+# no overrides at all -> passthrough, no needless copying.
+ok(_with_confirmed_overrides(raw, []) is raw, "no overrides -> the same list, untouched")
+
+nearby_fix = propose_name_fixes(
+    [{"t": 1217.0, "end": 1268.0, "kind": "speech", "segment_type": "host_speech",
+      "text": "Новый альбом «Префьюз 73» называется «One Word Extinguisher»."}],
+    merged,
+)
+ok(len(nearby_fix) == 1 and "Prefuse 73" in nearby_fix[0].text,
+   "…and once folded in, a nearby garbled mention resolves against it")
+
+
+# --- the replacement must not eat real words -----------------------------------------------
+# A window of prose ("Пичес и её") used to score 0.909 against "Peaches" and, being LONGER,
+# beat the bare "Пичес" — the replacement then deleted "и её" and the studio showed the editor
+# a plausible `Пичес и её → Peaches` diff to publish. A name run is capitalised THROUGHOUT.
+_swallow = propose_name_fixes(
+    [{"t": 100.0, "end": 160.0, "kind": "speech",
+      "text": "Пичес и её новый альбом. Слушаем Пичес прямо сейчас."}],
+    [{"start_sec": 120.0, "end_sec": 200.0, "artist": "Peaches", "title": "Tombstone, Baby"}],
+    [],
+)
+ok(len(_swallow) == 1 and _swallow[0].text
+   == "Peaches и её новый альбом. Слушаем Peaches прямо сейчас.",
+   "the name is corrected and the ordinary words around it survive")
+ok(all(f.original == "Пичес" for f in _swallow[0].fixes),
+   "only the name-shaped span is proposed, not a prose window")
+
+# ...and it must not fire INSIDE a longer word: `str.replace` is unanchored.
+_inside = propose_name_fixes(
+    [{"t": 100.0, "end": 160.0, "kind": "speech", "text": "Пичесленд и Пичес рядом."}],
+    [{"start_sec": 120.0, "end_sec": 200.0, "artist": "Peaches", "title": "Tombstone, Baby"}],
+    [],
+)
+ok(_inside[0].text == "Пичесленд и Peaches рядом.",
+   "word-bounded replacement leaves a longer word containing the name alone")
+
+print(f"\nverify_namefix_unit: OK ({checks} checks)")

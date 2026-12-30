@@ -1,0 +1,49 @@
+--- old/tooling/verify_timeline_unit.py
++++ fix/tooling/verify_timeline_unit.py
+@@ -272,6 +272,19 @@
+         info8 = asr.decode_talk_spans(samples, {"segments": []}, late, {"turns": []}, s, "ru")
+         check("a span whose decode starts late reports its silent head as empty",
+               any(e[0] == 35.0 and e[1] > 35.4 for e in info8["empty"]), str(info8["empty"]))
++        # The reverse: a LATER part of an utterance whose head touches an earlier span must not
++        # be pulled into that span (N175 1182 s: «Just» stranded at 1110.77 dragged the real
++        # sentence at 1182.63 into the first span, where identical words got it deleted).
++        rev = {"segments": [
++            {"start": 18.5, "end": 19.0, "text": "потерянное", "utt": "7", "utt_part": 0},
++            # Says what span 1 says (the host repeats the title after the song), and what the
++            # span-2 stub decode does NOT say — so only the old, wrong pull can delete it.
++            {"start": 41.0, "end": 44.0, "text": "старое начало", "utt": "7", "utt_part": 1},
++        ]}
++        info9 = asr.decode_talk_spans(samples, rev, music, {"turns": []}, s, "ru")
++        texts9 = [(float(r["start"]), r["text"]) for r in info9["segments"]]
++        check("a later part of an utterance is never pulled back into an earlier span",
++              any(st_ == 41.0 and t == "старое начало" for st_, t in texts9), str(texts9))
+         loop = {"segments": [{"start": 50.0, "end": 52.0, "text": "экс экс экс экс экс экс экс"}]}
+         music_all = {"segmentation": {"engine": "vad", "regions": [{"start": 0.0, "end": 60.0}]}}
+         info3 = asr.decode_talk_spans(samples, loop, music_all, {"turns": []}, s, "ru")
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -925,8 +925,22 @@
+         # published «Афро.» at 350.6-358.8 s (C6's torn word) and «Квартет.» at 542.8 s under
+         # v2, both repaired under v1. The span decode, which starts at the voice onset, says
+         # «Афрокубинская группа…» — the coverage test below removes the stranded copy.
+-        utts = {r.get("utt") for r in mine if r.get("utt")}
+-        stranded = [r for r in kept if r.get("utt") in utts and not any(r is m for m in mine)]
++        # Only EARLIER parts that sit BEFORE the window: a head stranded back in the song, never
++        # a later part pulled forward. N175 1182 s: the host names «Just You and Me Dancing»
++        # before the song and again after it; Whisper stranded the second sentence's «Just» at
++        # 1110.77, inside the first span, so its successor at 1182.63 was pulled into the FIRST
++        # span, judged against that span's identical words, and deleted — and the second span's
++        # decode had not heard it (a 15-word hole the v2e audit found where v1 had none).
++        first_part = {}
++        for r in mine:
++            u = r.get("utt")
++            if u:
++                first_part[u] = min(first_part.get(u, 10**6), int(r.get("utt_part") or 0))
++        stranded = [r for r in kept
++                    if r.get("utt") in first_part
++                    and int(r.get("utt_part") or 0) < first_part[r["utt"]]
++                    and float(r.get("end") or 0.0) <= a
++                    and not any(r is m for m in mine)]
+         # The clip reaches back to the start of every row it touches — a touching row the span
+         # decode repeats is removed WHOLE, so its words before the onset must be in the decode
+         # or they are lost (/code-review, 2026-10-04: «X Y Z тоже жестокая песня» starting 4 s

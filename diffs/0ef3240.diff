@@ -1,0 +1,250 @@
+--- old/tooling/verify_hallucinations_unit.py
++++ fix/tooling/verify_hallucinations_unit.py
+@@ -139,4 +139,27 @@
+               "Pasa el bombón mordiendo el duende"]:
+     ok(not is_hallucination(_real), f"NOT a loop, kept: {_real[:30]}")
+ 
++
++# --- B2: a letter held for four characters is not a word ------------------------------
++# REC-0f9d2aa6 published «Де тууууу кааааааааааааааааааааааа.» as HOST SPEECH over a song.
++# `_is_degenerate_loop` wants the same one-character TOKEN repeated; here the repetition is
++# inside the tokens, so it walked straight through.
++for _t in (
++    "Де тууууу кааааааааааааааааааааааа.",
++    "кааааааааааааааааааааааа",
++    "ааааа ооооо",
++):
++    ok(is_hallucination(_t), f"stretched run dropped: {_t[:28]!r}")
++
++# The filter may only remove what it RECOGNISES — real speech carrying one interjection,
++# or ordinary doubled letters, must survive. This is the half that makes the rule safe.
++for _t in (
++    "Ураааа, мы победили в этом матче",
++    "нет, нет, нет",
++    "no, no, no",
++    "Программа длинная, ссора была неизбежна",
++    "Теперь испанская группа Martires Del Compas",
++):
++    ok(not is_hallucination(_t), f"real speech kept: {_t[:32]!r}")
++
+ print(f"\nverify_hallucinations_unit: OK ({checks} checks)")
+--- old/tooling/verify_music_rework_unit.py
++++ fix/tooling/verify_music_rework_unit.py
+@@ -32,7 +32,8 @@
+         {"start": 100, "end": 600, "kind": "speech"},  # 8-min concert (no coverage) -> music
+         {"start": 600, "end": 700, "kind": "silence"}, # silence -> never music
+     ]
+-    asr = [{"start": i * 5, "end": i * 5 + 4, "confidence": 0.9} for i in range(20)]  # covers 0..100
++    asr = [{"start": i * 5, "end": i * 5 + 4, "confidence": 0.9}
++           for i in range(20)]  # covers 0..100
+     regions = refine_music_regions(structure, asr, S)
+     assert len(regions) == 1 and regions[0]["kind"] == "music"
+     assert regions[0]["start"] == 100 and regions[0]["end"] == 600, regions
+@@ -106,12 +107,90 @@
+     assert vote_offsets(100, 200, 1, 20) == [140.0]     # n=1 -> centre of [100,180]
+ 
+ 
++# --- F1: one probe is not evidence -----------------------------------------------------------
++# REC-0f9d2aa6: a 48-second block was probed exactly ONCE at stride 60 s, that single window
++# said *Kohei Tanaka — Tatakainokizuato* (a Japanese game-soundtrack composer) inside El Tangao
++# on a broadcast from 2000, and it became a track row plus a permanent `kohei-tanaka` artist.
++# Measured afterwards: nine probes across that song all return El Tangao, and so do both probes
++# of that very block. Two belts: a block that can hold two windows now gets two, and inside one
++# region a single-window identity loses to one with more evidence.
++def test_two_probes_per_block():
++    from app.pipeline.stages.music import _window_starts
++
++    class _S:
++        music_min_block_s = 15.0
++        music_block_stride_s = 60.0
++        music_block_intro_skip_s = 8.0
++        music_window_seconds = 20.0
++        music_max_windows = 60
++
++    samples = [0.0] * (16000 * 700)
++    block = [{"start": 618.8, "end": 666.8, "kind": "music"}]   # the real one, 48 s
++    starts = _window_starts(samples, _S(), block)
++    assert len(starts) == 2, f"a 48 s block must be probed twice, got {len(starts)}"
++    assert starts[0] != starts[1], "the two probes must not be the same window"
++    assert starts[-1] / 16000 + 20 <= 666.9, "the second probe must stay inside the block"
++
++    # A block too short for two non-overlapping windows still gets exactly one.
++    short = _window_starts(samples, _S(), [{"start": 100.0, "end": 125.0, "kind": "music"}])
++    assert len(short) == 1, f"a 25 s block cannot hold two 20 s windows, got {len(short)}"
++
++    # A long block is untouched by the new rule (stride still governs).
++    long_b = _window_starts(samples, _S(), [{"start": 0.0, "end": 300.0, "kind": "music"}])
++    assert len(long_b) >= 4, f"a 300 s block should still stride-probe, got {len(long_b)}"
++
++
++def test_single_window_identity_loses_the_region():
++    from app.pipeline.tracks import assign_region_tracks
++
++    region = [{"start": 600.0, "end": 700.0, "kind": "music"}]
++    runs = [
++        {"start_sec": 610.0, "end_sec": 630.0, "title": "El Tangao",
++         "artist": "Martires Del Compas", "n_windows": 3},
++        {"start_sec": 640.0, "end_sec": 660.0, "title": "Tatakainokizuato",
++         "artist": "Kohei Tanaka", "n_windows": 1},
++    ]
++    out = assign_region_tracks(runs, region, 15.0)
++    titles = [t.get("title") for t in out]
++    assert titles == ["El Tangao"], f"the one-window outlier must not survive: {titles}"
++    assert out[0]["start_sec"] == 600.0 and out[0]["end_sec"] == 700.0, (
++        "the winner takes the whole region, leaving no gap for the outlier")
++
++    # Equal evidence is NOT a vote — both stay, and the tiler splits the region as before.
++    tie = [dict(runs[0], n_windows=2), dict(runs[1], n_windows=2)]
++    assert len(assign_region_tracks(tie, region, 15.0)) == 2, "a tie must not drop either side"
++
++    # A lone run in its own region is still a track: this rule needs a rival to fire.
++    solo = [dict(runs[1])]
++    solo_titles = [t.get("title") for t in assign_region_tracks(solo, region, 15.0)]
++    assert solo_titles == ["Tatakainokizuato"], "a single run with no rival is left alone"
++
++
++def test_n_windows_never_persists():
++    from app.pipeline.tracks import build_tracks
++
++    class _S:
++        music_min_block_s = 15.0
++        music_min_track_s = 15.0
++
++    matches = [{"start": 610.0, "end": 630.0, "title": "El Tangao",
++                "artist": "Martires Del Compas"}]
++    out = build_tracks(matches, [{"start": 600.0, "end": 700.0, "kind": "music"}], None, 16000,
++                       _S())
++    assert out and "n_windows" not in out[0], (
++        "`n_windows` is vote evidence, not a column - it must not reach the insert")
++
++
+ def main():
+     test_refine_regions()
+     test_candidates()
+     test_voting()
+     test_vote_offsets()
+-    print("OK  music rework unit (refine regions · candidate segmentation · voting · concert collapse)")
++    test_two_probes_per_block()
++    test_single_window_identity_loses_the_region()
++    test_n_windows_never_persists()
++    print("OK  music rework unit (refine regions - candidates - voting - "
++          "concert collapse - F1 probe density + region vote)")
+ 
+ 
+ if __name__ == "__main__":
+--- old/worker/app/pipeline/hallucinations.py
++++ fix/worker/app/pipeline/hallucinations.py
+@@ -96,13 +96,36 @@
+     return len(toks) >= 2 and len(toks[0]) == 1 and all(t == toks[0] for t in toks)
+ 
+ 
++# A letter held for four or more characters. No Russian or English WORD does this; a decoder
++# stuck on a vowel over music does it constantly.
++_STRETCHED = re.compile(r"(.)\1{3,}")
++
++
++def _is_stretched_run(norm: str) -> bool:
++    """A segment made of held-out letters rather than words — defect B2.
++
++    REC-0f9d2aa6 published «Де тууууу кааааааааааааааааааааааа.» as host speech over a song.
++    `_is_degenerate_loop` could not catch it: that rule wants the same one-character TOKEN
++    repeated, and here the repetition is inside the tokens.
++
++    Deliberately conservative, because this deletes a segment outright. A single stretched
++    token only counts when it is essentially the whole segment, so an interjection inside real
++    speech survives — «Ураааа, мы победили» keeps all three of its words.
++    """
++    toks = norm.split()
++    if not toks:
++        return False
++    stretched = sum(1 for t in toks if _STRETCHED.search(t))
++    return stretched >= 2 or (stretched == 1 and len(toks) <= 2)
++
++
+ def is_hallucination(text: str) -> bool:
+     """True when the segment is NOTHING BUT known Whisper boilerplate, or a decoder loop."""
+     norm = _STRIP.sub(" ", (text or "").lower())
+     norm = re.sub(r"\s+", " ", norm).strip()
+     if not norm:
+         return False
+-    return bool(_RE.fullmatch(norm)) or _is_degenerate_loop(norm)
++    return bool(_RE.fullmatch(norm)) or _is_degenerate_loop(norm) or _is_stretched_run(norm)
+ 
+ 
+ def _normalize(text: str) -> str:
+--- old/worker/app/pipeline/stages/music.py
++++ fix/worker/app/pipeline/stages/music.py
+@@ -175,7 +175,20 @@
+                 first = False
+                 if t >= seg["end"]:
+                     break
+-            return out
++            # A block that can hold two non-overlapping windows must get two (defect F1).
++            # At stride 60 s a 48-second block was probed exactly ONCE, and that single probe
++            # named *Kohei Tanaka — Tatakainokizuato* — a Japanese game-soundtrack composer —
++            # inside El Tangao on a 2000 broadcast, which then became a 48-second track row and
++            # put `kohei-tanaka` in the artist canon as `active`. Measured afterwards: NINE
++            # probes spread over that song all return El Tangao, and both probes of that very
++            # block do too. One window is not evidence; the second one is nearly free and it is
++            # what lets `dedup_tracks`' outlier smoothing and the region vote see a majority.
++            if len(out) < 2 and (seg["end"] - seg["start"]) >= 2 * sample_len / sr:
++                tail = int(max(seg["start"], seg["end"] - sample_len / sr) * sr)
++                tail = max(0, min(tail, total - 1))
++                if not out or tail != out[-1]:
++                    out.append(tail)
++            return sorted(set(out))
+ 
+         per_block = [(seg, bs) for seg in music if (bs := block_starts(seg))]
+         flat = [b for _, bs in per_block for b in bs]
+--- old/worker/app/pipeline/tracks.py
++++ fix/worker/app/pipeline/tracks.py
+@@ -34,6 +34,9 @@
+         "album": canon.get("album"),
+         "isrc": canon.get("isrc"),
+         "raw": canon.get("raw"),
++        # How much evidence stands behind this identity. Internal only — `build_tracks`
++        # strips it before anything persists, because `tracks` has no such column.
++        "n_windows": len(group),
+     }
+ 
+ 
+@@ -98,6 +101,22 @@
+             ((i, r) for i, r in enumerate(runs) if rs <= float(r["start_sec"]) < re),
+             key=lambda x: float(x[1]["start_sec"]),
+         )
++        # Within one region, an identity backed by a SINGLE window loses to one backed by
++        # more (defect F1). A region is meant to be one song, so two disagreeing identities
++        # inside it are a recognition outlier, not two tracks — and the archive's own rule is
++        # that an empty slot a human can fill beats a confident wrong name. Only fires when
++        # the evidence is actually lopsided; equal counts are left alone for the tiler.
++        if len(in_runs) > 1:
++            best = max(int(r.get("n_windows") or 1) for _i, r in in_runs)
++            if best > 1:
++                # Mark the losers used FIRST: the defensive tail below re-emits any run no
++                # region claimed, which would hand the outlier back its own track row and
++                # undo the whole vote.
++                for i, r in in_runs:
++                    if int(r.get("n_windows") or 1) <= 1:
++                        used[i] = True
++                in_runs = [(i, r) for i, r in in_runs
++                           if int(r.get("n_windows") or 1) > 1]
+         if in_runs:
+             for k, (i, r) in enumerate(in_runs):
+                 used[i] = True
+@@ -410,8 +429,14 @@
+         if seg.get("kind") == "music" and (seg["end"] - seg["start"]) >= settings.music_min_block_s
+     ]
+     if not regions:
+-        return refine_boundaries(runs, samples, sr)
+-    return assign_region_tracks(runs, regions, settings.music_min_track_s)
++        out = refine_boundaries(runs, samples, sr)
++    else:
++        out = assign_region_tracks(runs, regions, settings.music_min_track_s)
++    # `n_windows` is evidence for the vote above, not a column — strip it before it reaches
++    # the finalizer's insert.
++    for t in out:
++        t.pop("n_windows", None)
++    return out
+ 
+ 
+ def refine_boundaries(tracks: list[dict], samples, sr: int) -> list[dict]:

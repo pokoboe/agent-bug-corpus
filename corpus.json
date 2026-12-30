@@ -1,0 +1,1607 @@
+{
+ "about": "See README.md. Verdicts, defect texts and found_by are judged by hand from the commit and the replay.",
+ "confirmed": [
+  {
+   "fix": "04243c8",
+   "parent": "e725b11",
+   "date": "2026-11-18",
+   "subject": "fix(recognition): a dense vote hears the song, not the performer; noise does not vote; a failed probe is counted (SPEC-0032)",
+   "defect": "One-off wrong answers from the music recognizer outvoted a song heard repeatedly; false tracks appeared inside a real one.",
+   "found_by": "owner",
+   "found_by_basis": "owner's report on a published show",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_text_properties.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "24c89ca",
+     "date": "2026-10-06",
+     "lines": 16,
+     "claude": true
+    },
+    {
+     "commit": "302caab",
+     "date": "2026-10-07",
+     "lines": 14,
+     "claude": true
+    },
+    {
+     "commit": "e725b11",
+     "date": "2026-11-17",
+     "lines": 6,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "e725b11",
+   "parent": "48f385f",
+   "date": "2026-11-17",
+   "subject": "fix(recognition): a short host link is speech, a song owns its blocks, a segue is found by listening (SPEC-0030)",
+   "defect": "Host links of 8-12 s were dropped on length alone, so the host's words were hidden as lyrics.",
+   "found_by": "owner",
+   "found_by_basis": "owner's report on a published show",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_segmentation_unit.py",
+     "mode": "torch",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "f334272",
+     "date": "2026-06-06",
+     "lines": 27,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 24,
+     "claude": true
+    },
+    {
+     "commit": "fc7efc3",
+     "date": "2026-09-08",
+     "lines": 10,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "60636b4",
+   "parent": "b7ad203",
+   "date": "2026-10-08",
+   "subject": "fix(worker): SPEC-0020 — a span decode that loses the voice is tried again (best of 3 by voice coverage)",
+   "defect": "A decode that returned only noise was accepted, and the show's opening paragraph was lost.",
+   "found_by": "real_data",
+   "found_by_basis": "full corpus run: word error rate of one show went 21.6 -> 50.8 %",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_timeline_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "9e7a373",
+     "date": "2026-10-04",
+     "lines": 10,
+     "claude": true
+    },
+    {
+     "commit": "9afe645",
+     "date": "2026-10-07",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "a501f40",
+   "parent": "9d28ad2",
+   "date": "2026-10-07",
+   "subject": "fix(worker): SPEC-0020 — the host talking over the music is decoded from where he began (v2)",
+   "defect": "The host talking over the end of a song was cut off, and a 27 s break was hidden as lyrics.",
+   "found_by": "real_data",
+   "found_by_basis": "corpus run on a real show",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_timeline_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "9e7a373",
+     "date": "2026-10-04",
+     "lines": 4,
+     "claude": true
+    },
+    {
+     "commit": "65add2d",
+     "date": "2026-10-06",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "9dcb783",
+   "parent": "9e7a373",
+   "date": "2026-10-04",
+   "subject": "fix(worker): SPEC-0020 2a — never pull a later part of an utterance into an earlier span",
+   "defect": "A repeated phrase later in the show was pulled into an earlier span and deleted: a 15-word hole.",
+   "found_by": "real_data",
+   "found_by_basis": "coverage audit that re-decodes the audio",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_timeline_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "9e7a373",
+     "date": "2026-10-04",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "04ccc61",
+   "parent": "c56ccf5",
+   "date": "2026-09-30",
+   "subject": "fix(show): SPEC-0017 code review — 10 findings, and no song lyrics anywhere",
+   "defect": "Saving only a timing change published the machine's unconfirmed text as human-confirmed; song lyrics reached the page.",
+   "found_by": "review",
+   "found_by_basis": "code review of c56ccf5",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_override_merge.py",
+     "mode": "plain",
+     "side": "backend"
+    },
+    {
+     "suite": "verify_editor_gating_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "c56ccf5",
+     "date": "2026-09-30",
+     "lines": 23,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 2,
+     "claude": true
+    },
+    {
+     "commit": "f334272",
+     "date": "2026-06-06",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "8f12af1",
+   "parent": "9d3250b",
+   "date": "2026-09-20",
+   "subject": "fix(reading): SPEC-0011 repaired nothing — the fixtures agreed with the bug (A10)",
+   "defect": "The repair rule repaired nothing: its conditions and its fixtures were fitted to the same five rows.",
+   "found_by": "owner",
+   "found_by_basis": "owner re-processed a show and sent a screenshot",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_finalize_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "9d3250b",
+     "date": "2026-09-19",
+     "lines": 31,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "7a0f037",
+   "parent": "a022e58",
+   "date": "2026-09-16",
+   "subject": "fix(review 4): the speaker fix republished sung lyrics as the host speaking",
+   "defect": "A safety hatch was off by one: two surviving turns still forced the single-speaker collapse it existed to prevent.",
+   "found_by": "review",
+   "found_by_basis": "code review of 7212a66..a022e58",
+   "strength": "compat",
+   "suites": [
+    {
+     "suite": "verify_speaker_clustering_unit.py",
+     "mode": "compat",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "a022e58",
+     "date": "2026-09-16",
+     "lines": 23,
+     "claude": true
+    },
+    {
+     "commit": "a05999c",
+     "date": "2026-09-15",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "043e9aa",
+     "date": "2026-09-14",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "e2a45c7",
+   "parent": "1c13e36",
+   "date": "2026-09-15",
+   "subject": "fix(review): the flip's evidence measured a rule production does not use",
+   "defect": "A show with no music was treated as one whole-file song, and talk breaks between songs were not handed on.",
+   "found_by": "review",
+   "found_by_basis": "code review of 1c13e36",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_music_resilience_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "222299a",
+     "date": "2026-09-14",
+     "lines": 7,
+     "claude": true
+    },
+    {
+     "commit": "4751b23",
+     "date": "2026-09-06",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "8f8df72",
+     "date": "2026-09-12",
+     "lines": 3,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "4768d1c",
+   "parent": "6a1671e",
+   "date": "2026-09-12",
+   "subject": "fix(review): the A8 writer could mint a wrong MBID three ways, and my A2 write lost its audit trail",
+   "defect": "A wrong external id could be written to a track, a band named 'X of Y' counted as two acts, and internal ids leaked to anonymous readers.",
+   "found_by": "review",
+   "found_by_basis": "code review, 15 findings",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_announce_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    },
+    {
+     "suite": "verify_editor_gating_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    },
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "3033162",
+     "date": "2026-09-12",
+     "lines": 7,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "de24825",
+     "date": "2026-09-11",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "2d53ecf",
+   "parent": "6ac207c",
+   "date": "2026-09-12",
+   "subject": "fix(review): E5 was half-applied, the anon anchor leaked ids, and three mutations survived",
+   "defect": "The dead-link guard was added in one place; two call sites beside it still served merged and rejected pages.",
+   "found_by": "review",
+   "found_by_basis": "code review of the previous fix (3355ce4)",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_editor_gating_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 4,
+     "claude": true
+    },
+    {
+     "commit": "485276e",
+     "date": "2026-07-16",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "3355ce4",
+   "parent": "60717a7",
+   "date": "2026-09-11",
+   "subject": "fix(anchors): E5 — an anchor never links to a merged or rejected canon row",
+   "defect": "Links to merged or rejected host and artist pages were still produced.",
+   "found_by": "audit",
+   "found_by_basis": "the agent re-read the code against its own rule; latent, no dead link existed yet",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_entity_anchors_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "ac67565",
+     "date": "2026-07-03",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 1,
+     "claude": true
+    },
+    {
+     "commit": "485276e",
+     "date": "2026-07-16",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "6956fc1",
+   "parent": "e587b6d",
+   "date": "2026-09-11",
+   "subject": "fix(anchors): E4 — a track artist stops telling anonymous readers a human checked it",
+   "defect": "Every machine-recognized artist was shown to readers as verified by a human.",
+   "found_by": "audit",
+   "found_by_basis": "the agent read the database before the code",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_editor_gating_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "13d07dc",
+     "date": "2026-09-11",
+     "lines": 1,
+     "claude": true
+    },
+    {
+     "commit": "ac67565",
+     "date": "2026-07-03",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "078c228",
+   "parent": "df08d80",
+   "date": "2026-09-11",
+   "subject": "fix(review): the probe corrupted its own headline number, and five mutations survived",
+   "defect": "Names with search-syntax characters reached the external query unescaped.",
+   "found_by": "review",
+   "found_by_basis": "code review of faf7b8f",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "faf7b8f",
+     "date": "2026-09-11",
+     "lines": 3,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "798de9e",
+   "parent": "308954f",
+   "date": "2026-09-10",
+   "subject": "fix(namefix): one canonical, one surface per block — the artist is not the man he imitates",
+   "defect": "A man being imitated was renamed to the artist who imitates him.",
+   "found_by": "real_data",
+   "found_by_basis": "second write run on the real archive",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_namefix_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "e41b425",
+     "date": "2026-07-20",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "308954f",
+   "parent": "1ddeaaa",
+   "date": "2026-09-10",
+   "subject": "fix(namefix): the first --write run WAS the measurement — five bad proposals, five gates fewer",
+   "defect": "Five wrong name corrections were one click from publication, e.g. a person replaced by a duo.",
+   "found_by": "real_data",
+   "found_by_basis": "first write run on the real archive",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_namefix_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": []
+  },
+  {
+   "fix": "1ddeaaa",
+   "parent": "ec9be38",
+   "date": "2026-09-10",
+   "subject": "fix(review): both A2 gates were wrong in opposite directions — rebuilt and property-tested",
+   "defect": "A new gate also refused correct repairs: misspellings in the same script were no longer recovered.",
+   "found_by": "review",
+   "found_by_basis": "code review of ec9be38",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_namefix_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "ec9be38",
+     "date": "2026-09-10",
+     "lines": 5,
+     "claude": true
+    },
+    {
+     "commit": "df273d5",
+     "date": "2026-09-03",
+     "lines": 2,
+     "claude": true
+    },
+    {
+     "commit": "e41b425",
+     "date": "2026-07-20",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "1765ae0",
+   "parent": "b9996e5",
+   "date": "2026-09-10",
+   "subject": "fix(review): D4 — the drift check could be fooled by prose, and \"active canon\" was only a docstring",
+   "defect": "A rejected artist page still collected people: the 'active only' rule existed only in a docstring.",
+   "found_by": "review",
+   "found_by_basis": "code review of fdc7ba7..b9996e5",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "fdc7ba7",
+     "date": "2026-09-10",
+     "lines": 4,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "18c5db0",
+   "parent": "670bf34",
+   "date": "2026-09-09",
+   "subject": "fix(entities): E3's prefix fold went the wrong way on live data — the tracklist decides",
+   "defect": "Two forms of one name were merged the wrong way, dropping the surname.",
+   "found_by": "real_data",
+   "found_by_basis": "dry run over stored rows of real shows",
+   "strength": "compat",
+   "suites": [
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "compat",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "a0ddc10",
+     "date": "2026-09-08",
+     "lines": 5,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "9c43148",
+   "parent": "e5bdb6f",
+   "date": "2026-09-08",
+   "subject": "fix(review): 15 findings on RC-3 — the rename is withdrawn and reverted on the live archive",
+   "defect": "Different acts were treated as the same one ('Les Paul' = 'Paul', '!!!' = '+/-').",
+   "found_by": "review",
+   "found_by_basis": "code review, 15 findings; four live renames reverted",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_music_canon_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "7dd0738",
+     "date": "2026-09-08",
+     "lines": 45,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "0a67421",
+   "parent": "18d1fc2",
+   "date": "2026-09-08",
+   "subject": "fix(review): 15 findings from the code review of items 1 and 2 — all real, all fixed",
+   "defect": "A short name matched inside longer words, a self-titled album removed its own artist, a contested track was missed.",
+   "found_by": "review",
+   "found_by_basis": "code review, 15 findings",
+   "strength": "compat",
+   "suites": [
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "compat",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "922dd50",
+     "date": "2026-09-08",
+     "lines": 20,
+     "claude": true
+    },
+    {
+     "commit": "c5e6173",
+     "date": "2026-09-08",
+     "lines": 16,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "1c64315",
+   "parent": "0219c90",
+   "date": "2026-09-04",
+   "subject": "fix: act on the code review — two of my own fixes were destructive, one was vacuous",
+   "defect": "A filter for stretched noise deleted whole sentences of real speech.",
+   "found_by": "review",
+   "found_by_basis": "code review of the session's 18 commits",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_hallucinations_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "bb2991a",
+     "date": "2026-09-04",
+     "lines": 4,
+     "claude": true
+    },
+    {
+     "commit": "0ef3240",
+     "date": "2026-09-04",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "9709ddb",
+     "date": "2026-09-04",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "9709ddb",
+   "parent": "0ef3240",
+   "date": "2026-09-04",
+   "subject": "fix(entities): phase 3 — a linked mention is published under the canon name (E1)",
+   "defect": "A mention linked to the right artist was still published under the misheard name.",
+   "found_by": "real_data",
+   "found_by_basis": "diagnosis of a show the owner reported",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_entities_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "485276e",
+     "date": "2026-07-16",
+     "lines": 5,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "0ef3240",
+   "parent": "d8104d9",
+   "date": "2026-09-04",
+   "subject": "fix(recognition): phase 2 — one probe is not evidence (F1), and a held-out letter is not a word (B2)",
+   "defect": "A 48 s block was identified from a single probe, which created a false artist; stretched noise was published as host speech.",
+   "found_by": "real_data",
+   "found_by_basis": "re-probing the audio of a show the owner reported",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_hallucinations_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    },
+    {
+     "suite": "verify_music_rework_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 3,
+     "claude": true
+    },
+    {
+     "commit": "0c1455f",
+     "date": "2026-09-03",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "57b1e0a",
+   "parent": "f8d84d1",
+   "date": "2026-09-03",
+   "subject": "fix(asr): find the language windows with VAD, and make the split measurable",
+   "defect": "The language of a show was sampled from silence, because a wrong structure map was trusted.",
+   "found_by": "owner",
+   "found_by_basis": "owner split the show by hand",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_chunked_lang_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 3,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "0c1455f",
+   "parent": "869e722",
+   "date": "2026-09-03",
+   "subject": "fix(reading): speaker-domain regression in the bleed handoff + the ¡X! decoder-loop family",
+   "defect": "A repeating noise pattern passed the filter with high confidence.",
+   "found_by": "real_data",
+   "found_by_basis": "diagnosis of a show the owner reported",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_hallucinations_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "5ed5e03",
+     "date": "2026-09-03",
+     "lines": 11,
+     "claude": true
+    },
+    {
+     "commit": "e237062",
+     "date": "2026-07-22",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "c4815a1",
+   "parent": "5ed5e03",
+   "date": "2026-09-03",
+   "subject": "fix(security): close the delete-any-recording chain, the moderator bypass and the JWT alg hole",
+   "defect": "A machine suggestion hid the correction a human had already confirmed.",
+   "found_by": "review",
+   "found_by_basis": "first code review of the backend",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_fusion_unit.py",
+     "mode": "plain",
+     "side": "backend"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 22,
+     "claude": true
+    },
+    {
+     "commit": "f334272",
+     "date": "2026-06-06",
+     "lines": 7,
+     "claude": true
+    },
+    {
+     "commit": "56e4705",
+     "date": "2026-07-17",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "df273d5",
+   "parent": "b8e4beb",
+   "date": "2026-09-03",
+   "subject": "fix(recognition): the hallucination filter was deleting real speech; namefix was eating words",
+   "defect": "Correcting a name deleted the ordinary words around it.",
+   "found_by": "review",
+   "found_by_basis": "code review of 20 commits",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_namefix_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 18,
+     "claude": true
+    },
+    {
+     "commit": "e41b425",
+     "date": "2026-07-20",
+     "lines": 13,
+     "claude": true
+    },
+    {
+     "commit": "de9afa7",
+     "date": "2026-07-20",
+     "lines": 13,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "b8e4beb",
+   "parent": "bbb5af9",
+   "date": "2026-09-03",
+   "subject": "fix(recognition): romanize no longer feeds the announcement recognizer its own output",
+   "defect": "A word ending a finished sentence was moved into the next paragraph; substitutions were counted wrongly.",
+   "found_by": "review",
+   "found_by_basis": "code review of the 2026-07-26 batch",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_reading_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    },
+    {
+     "suite": "verify_romanize_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "7196106",
+     "date": "2026-07-26",
+     "lines": 33,
+     "claude": true
+    },
+    {
+     "commit": "7a49fcb",
+     "date": "2026-07-26",
+     "lines": 16,
+     "claude": true
+    },
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 11,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "ec2aaca",
+   "parent": "fc77fee",
+   "date": "2026-07-26",
+   "subject": "fix(recognition): reunite a band name split by its own track (\"«The\" | [track] | \"Good Life»\")",
+   "defect": "A band name was split in two by its own song.",
+   "found_by": "real_data",
+   "found_by_basis": "a real show, reporter not stated in the commit",
+   "strength": "step",
+   "suites": [
+    {
+     "suite": "verify_reading_unit.py",
+     "mode": "step",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": []
+  },
+  {
+   "fix": "557b338",
+   "parent": "ec0b0c6",
+   "date": "2026-07-22",
+   "subject": "fix(recognition): a proposal must be a catalog record, not LLM text",
+   "defect": "Text invented by the language model was proposed as a catalogue record.",
+   "found_by": "owner",
+   "found_by_basis": "owner asked why unverified names were proposed",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_setlist_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "a497587",
+   "parent": "e41b425",
+   "date": "2026-07-21",
+   "subject": "fix(recognition): NEW-4 — a station ident is no longer swallowed as host_speech",
+   "defect": "A station announcement was published as the host speaking.",
+   "found_by": "owner",
+   "found_by_basis": "owner's report on a published show",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_talk_islands_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 7,
+     "claude": true
+    },
+    {
+     "commit": "f31c985",
+     "date": "2026-07-20",
+     "lines": 5,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "14a43e6",
+   "parent": "f31c985",
+   "date": "2026-07-20",
+   "subject": "fix(recognition): NEW-6 fallback — a region with no transcribed vocals still gets its intro tagged",
+   "defect": "A song's unaccompanied intro was published as host speech.",
+   "found_by": "owner",
+   "found_by_basis": "owner's report on a published show",
+   "strength": "compat",
+   "suites": [
+    {
+     "suite": "verify_bleed_unit.py",
+     "mode": "compat",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "f31c985",
+     "date": "2026-07-20",
+     "lines": 6,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "29bde3b",
+   "parent": "a737b16",
+   "date": "2026-07-02",
+   "subject": "fix(review): editor-gate confidence columns + strip internal conf key (arch review)",
+   "defect": "An internal score was stored in published data, although a comment said it was removed.",
+   "found_by": "review",
+   "found_by_basis": "architecture review of 2b27192..HEAD",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_reading_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 5,
+     "claude": true
+    },
+    {
+     "commit": "e0f4b31",
+     "date": "2026-06-29",
+     "lines": 3,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "2b27192",
+   "parent": "ba52b77",
+   "date": "2026-06-28",
+   "subject": "fix(worker): GPU filelock thread-local leak + transient I/O retry (ADR-0032)",
+   "defect": "A lock released on another thread stayed held, and the GPU was blocked for every later job.",
+   "found_by": "real_data",
+   "found_by_basis": "live hang, found with a process dump",
+   "strength": "direct",
+   "suites": [
+    {
+     "suite": "verify_gpu_lock_unit.py",
+     "mode": "plain",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 5,
+     "claude": true
+    },
+    {
+     "commit": "94fc300",
+     "date": "2026-06-27",
+     "lines": 2,
+     "claude": true
+    },
+    {
+     "commit": "84d5202",
+     "date": "2026-06-27",
+     "lines": 1,
+     "claude": true
+    }
+   ]
+  },
+  {
+   "fix": "e7963f4",
+   "parent": "cbab3a0",
+   "date": "2026-06-24",
+   "subject": "fix(worker): guard reading refine against LLM marker-remap corruption (NEW-3)",
+   "defect": "A one-word fragment before a song was left as an empty-length block of its own.",
+   "found_by": "real_data",
+   "found_by_basis": "duplicated blocks in the reading view",
+   "strength": "step",
+   "suites": [
+    {
+     "suite": "verify_reading_unit.py",
+     "mode": "step",
+     "side": "worker"
+    }
+   ],
+   "changed_lines_written_by": [
+    {
+     "commit": "30609dd",
+     "date": "2026-06-24",
+     "lines": 2,
+     "claude": true
+    }
+   ]
+  }
+ ],
+ "excluded": [
+  {
+   "fix": "8e6f0ff",
+   "parent": "04243c8",
+   "date": "2026-11-18",
+   "subject": "fix(reading): talk over a song's intro is read before the song (SPEC-0033)",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "d6c9542",
+   "parent": "6aa1b50",
+   "date": "2026-10-12",
+   "subject": "fix: /code-review 6ed8aea — head-span property, contract breaches in metrics, one job helper, honest verdicts",
+   "reason": "no_signal",
+   "found_by": "review",
+   "note": "the fix's tests also pass on its parent"
+  },
+  {
+   "fix": "6aa1b50",
+   "parent": "62c2db2",
+   "date": "2026-10-12",
+   "subject": "fix(worker): the show's head is decoded from the voice, not the jingle; G6 turn-list contract; SPEC-0020 closed",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "fa25bb4",
+   "parent": "c1ba880",
+   "date": "2026-10-08",
+   "subject": "fix(worker): SPEC-0020 review of the host-over-music fix — full-list corpus pin, inner-span property, talk_spans split",
+   "reason": "bad_check",
+   "found_by": "review",
+   "note": "the fix's own property is red on the fix; the property was wrong and was corrected in 7a61c47"
+  },
+  {
+   "fix": "9afe645",
+   "parent": "047dc24",
+   "date": "2026-10-07",
+   "subject": "fix(worker): SPEC-0020 second review round — cut the repeated stretch, don't drop a row; phase 3 retires recover_onsets from v2",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "047dc24",
+   "parent": "aa5864c",
+   "date": "2026-10-07",
+   "subject": "fix(worker): SPEC-0020 2a — a span row that repeats a kept main row is not published twice",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "8f653a9",
+   "parent": "302caab",
+   "date": "2026-10-07",
+   "subject": "revert(worker): SPEC-0020 — drop the 5 % no-host rule (owner rejected)",
+   "reason": "revert",
+   "found_by": "owner",
+   "note": "revert: the rule was removed together with its tests"
+  },
+  {
+   "fix": "302caab",
+   "parent": "24c89ca",
+   "date": "2026-10-07",
+   "subject": "fix(worker): SPEC-0020 review round — the arbiter deletes only on evidence, segues survive 2c-2, no host means no host speech",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "bebdf3e",
+   "parent": "cee37aa",
+   "date": "2026-10-06",
+   "subject": "fix(worker): SPEC-0020 2a — an oracle arbitrates a refused span; the N236 hole was an invention",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "65add2d",
+   "parent": "580dcce",
+   "date": "2026-10-06",
+   "subject": "fix(worker): SPEC-0020 2c-1 review — region membership by overlap, typed timeline edges",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "961bd00",
+   "parent": "04ccc61",
+   "date": "2026-09-30",
+   "subject": "fix(worker): SPEC-0019 — one run per job, and concurrent shows share the machine",
+   "reason": "no_gate",
+   "found_by": "real_data",
+   "note": "no earlier suite covered this code, so there was no green gate to be wrong"
+  },
+  {
+   "fix": "7e987e1",
+   "parent": "c318158",
+   "date": "2026-09-16",
+   "subject": "revert(SPEC-0008): the filter is withdrawn — only the measurement ships",
+   "reason": "revert",
+   "found_by": "review",
+   "note": "revert: the feature was removed together with its tests"
+  },
+  {
+   "fix": "c318158",
+   "parent": "7a0f037",
+   "date": "2026-09-16",
+   "subject": "fix(review 5): the dedicated label was itself a speaker — remove the turns instead",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "59d9e48",
+   "parent": "c1b6883",
+   "date": "2026-09-15",
+   "subject": "fix(chunked): the path every real show takes recorded nothing about its segmentation",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "a05999c",
+   "parent": "7212a66",
+   "date": "2026-09-15",
+   "subject": "fix(review 3): the gate was inferred from process state; it is now the segmenter's own output",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it; the checks that fail with stubs fail because the test patches the missing function"
+  },
+  {
+   "fix": "7212a66",
+   "parent": "e2a45c7",
+   "date": "2026-09-15",
+   "subject": "fix(review 2): the islands fix created the opposite defect, and the evidence was wrong a third time",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the failing checks are about newly added reporting fields"
+  },
+  {
+   "fix": "222299a",
+   "parent": "d901de5",
+   "date": "2026-09-14",
+   "subject": "fix(review): the discriminator would have been a silent no-op everywhere but this machine",
+   "reason": "not_proven",
+   "found_by": "review",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "240d70b",
+   "parent": "0a8ba01",
+   "date": "2026-09-11",
+   "subject": "revert(moderation): 2fd29f0 goes back, and the next attempt is specified first",
+   "reason": "revert",
+   "found_by": "review",
+   "note": "revert: the feature was removed together with its tests"
+  },
+  {
+   "fix": "2fd29f0",
+   "parent": "798de9e",
+   "date": "2026-09-11",
+   "subject": "fix(moderation): the moderator's spelling reaches the PAGE, not just the entity row",
+   "reason": "withdrawn",
+   "found_by": "owner",
+   "note": "no earlier suite; the fix itself was reverted the same day (240d70b)"
+  },
+  {
+   "fix": "2da1f8a",
+   "parent": "1dcddf2",
+   "date": "2026-09-10",
+   "subject": "revert(recognition): F5 — the evidence measured the wrong path, so the fix goes back",
+   "reason": "revert",
+   "found_by": "review",
+   "note": "revert: the feature was removed together with its tests"
+  },
+  {
+   "fix": "1dcddf2",
+   "parent": "75ee484",
+   "date": "2026-09-10",
+   "subject": "fix(recognition): F5 — NEW-7 fired when the show had already opened, truncating the first song",
+   "reason": "not_a_defect",
+   "found_by": "real_data",
+   "note": "replays as green/red/green, but the fix was reverted (2da1f8a): its evidence came from the wrong data path. A three-state replay alone would have accepted it"
+  },
+  {
+   "fix": "5b7987c",
+   "parent": "67e78b2",
+   "date": "2026-09-10",
+   "subject": "fix(review): 15 findings on the contract check — it shipped with its own failure signature",
+   "reason": "no_signal",
+   "found_by": "review",
+   "note": "changes to the test tooling itself; the tests also pass on the parent"
+  },
+  {
+   "fix": "c741bc3",
+   "parent": "e26af69",
+   "date": "2026-09-08",
+   "subject": "fix(fixture): the owner's Track#9 was mis-cut — 100 s of DJ speech was labelled music",
+   "reason": "no_signal",
+   "found_by": "owner",
+   "note": "a correction of hand-made ground truth, not of code"
+  },
+  {
+   "fix": "427aedb",
+   "parent": "1cd08d6",
+   "date": "2026-09-06",
+   "subject": "revert(asr): RC-2 defaulted OFF — the fixture says it is a net loss, and my blast radius was wrong",
+   "reason": "revert",
+   "found_by": "real_data",
+   "note": "revert: turned off by default after a run on hand-split shows"
+  },
+  {
+   "fix": "1cd08d6",
+   "parent": "fe2a9a2",
+   "date": "2026-09-06",
+   "subject": "fix(asr): RC-2 — decode speech regions, not eight-minute chunks",
+   "reason": "withdrawn",
+   "found_by": "real_data",
+   "note": "the fix made real shows worse and was turned off (427aedb)"
+  },
+  {
+   "fix": "cf1d5c5",
+   "parent": "a0073dd",
+   "date": "2026-09-04",
+   "subject": "revert(music): the region vote cost four real tracks — probe density alone fixes F1",
+   "reason": "revert",
+   "found_by": "real_data",
+   "note": "revert: the rule was removed after a full pipeline run"
+  },
+  {
+   "fix": "4e6ecf5",
+   "parent": "9709ddb",
+   "date": "2026-09-04",
+   "subject": "fix(asr): phase 1 — Whisper no longer prompts itself with what it just decoded (B1)",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the check sees that a setting is not passed to the recognizer, not the invented sentence it caused; the commit measured that on real audio"
+  },
+  {
+   "fix": "f8d84d1",
+   "parent": "0c1455f",
+   "date": "2026-09-03",
+   "subject": "fix(asr): never force a show-wide language off a single detection window",
+   "reason": "no_signal",
+   "found_by": "owner",
+   "note": "the fix's tests also pass on its parent"
+  },
+  {
+   "fix": "5ed5e03",
+   "parent": "355ff8b",
+   "date": "2026-09-03",
+   "subject": "fix(pipeline): the finalizer no longer destroys human work, and the pass order has one copy",
+   "reason": "no_gate",
+   "found_by": "review",
+   "note": "no earlier suite covered this code (13 % coverage); two checks do show the defect"
+  },
+  {
+   "fix": "7196106",
+   "parent": "43d8dc8",
+   "date": "2026-07-26",
+   "subject": "fix(recognition): setlist fusion merges with the announcement recognizer, no longer clobbers it",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "43d8dc8",
+   "parent": "ec2aaca",
+   "date": "2026-07-26",
+   "subject": "fix(recognition): #3B — identify foreign acts the DJ announces in Cyrillic (romanize -> MB)",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "f9f54ed",
+   "parent": "1dae8db",
+   "date": "2026-07-25",
+   "subject": "fix(recognition): NEW-7 — the show-opening announcement is not part of the first track",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "1dae8db",
+   "parent": "e237062",
+   "date": "2026-07-25",
+   "subject": "fix(recognition): a speech block starts where the DJ starts talking, not where Whisper catches up",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "e237062",
+   "parent": "0b30b1f",
+   "date": "2026-07-22",
+   "subject": "fix(asr): drop Whisper's subtitle-credit hallucinations before they reach the page",
+   "reason": "no_gate",
+   "found_by": "owner",
+   "note": "no earlier suite covered this code"
+  },
+  {
+   "fix": "2d2a9f5",
+   "parent": "602248d",
+   "date": "2026-07-21",
+   "subject": "fix(recognition): namefix sees confirmed track_overrides; tracks get their own covers",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the fix's tests only fail on a function or field the old code does not have; the defect is described in the commit but this replay does not prove it"
+  },
+  {
+   "fix": "4e220cc",
+   "parent": "14a43e6",
+   "date": "2026-07-20",
+   "subject": "fix(recognition): NEW-6b — the LLM no longer undoes geometry for a performing voice",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the failing check is about a newly added internal marker"
+  },
+  {
+   "fix": "f31c985",
+   "parent": "de9afa7",
+   "date": "2026-07-20",
+   "subject": "fix(recognition): NEW-6 — a song's a-cappella intro/tail is lyrics, not host speech",
+   "reason": "not_proven",
+   "found_by": "owner",
+   "note": "the suite that shows the defect is new; the older suite fails on a newly added marker"
+  },
+  {
+   "fix": "a698929",
+   "parent": "ced1964",
+   "date": "2026-06-29",
+   "subject": "fix(synthesis): Ollama retry + per-chunk refine tolerance (ADR-0033)",
+   "reason": "no_gate",
+   "found_by": "real_data",
+   "note": "no earlier suite covered this code"
+  },
+  {
+   "fix": "ced1964",
+   "parent": "baec7ec",
+   "date": "2026-06-29",
+   "subject": "fix(reading): catch lyrics-as-speech via low ASR confidence (P2-C, ADR-0033)",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the failing check is about a newly added field"
+  },
+  {
+   "fix": "baec7ec",
+   "parent": "844aed6",
+   "date": "2026-06-29",
+   "subject": "fix(synthesis): scope refine-prompt capitalization to sentence-start + proper nouns (P2-A, ADR-0033)",
+   "reason": "not_proven",
+   "found_by": "real_data",
+   "note": "the check only looks for a phrase in the prompt, not at the model's output"
+  },
+  {
+   "fix": "94fc300",
+   "parent": "e824192",
+   "date": "2026-06-27",
+   "subject": "fix(asr): repair per-chunk language drift in the chunked transcribe",
+   "reason": "no_gate",
+   "found_by": "real_data",
+   "note": "no earlier suite covered this code"
+  }
+ ],
+ "measurement_errors": [
+  {
+   "commit": "5e16899",
+   "date": "2026-09-04",
+   "found_by": "owner",
+   "error": "0 recognized tracks was explained by rare material; the owner matched 11 of 13 by hand, so the fault was in the code."
+  },
+  {
+   "commit": "6c6c608",
+   "date": "2026-09-04",
+   "found_by": "agent",
+   "error": "The scorer counted a correct host name as a miss because of a double space."
+  },
+  {
+   "commit": "47822c4",
+   "date": "2026-09-04",
+   "found_by": "agent",
+   "error": "A decision record cited numbers from a scratch script and compared them with a stale baseline."
+  },
+  {
+   "commit": "427aedb",
+   "date": "2026-09-06",
+   "found_by": "real_data",
+   "error": "An improvement was measured against the agent's own reproduction, not the production path; on real shows it was a loss."
+  },
+  {
+   "commit": "e26af69",
+   "date": "2026-09-08",
+   "found_by": "owner",
+   "error": "All acceptance criteria asked whether talk is found; none asked how much music is called talk. A second hand-split show exposed it."
+  },
+  {
+   "commit": "9c43148",
+   "date": "2026-09-08",
+   "found_by": "review",
+   "error": "The linking score picked the row to score by comparing it with the right answer; a query used a field name the search engine reads as NOT."
+  },
+  {
+   "commit": "1765ae0",
+   "date": "2026-09-10",
+   "found_by": "review",
+   "error": "A check meant to notice a dropped database column also read the docstring, so prose could satisfy it."
+  },
+  {
+   "commit": "2da1f8a",
+   "date": "2026-09-10",
+   "found_by": "review",
+   "error": "The evidence was read from rows the pass had already processed, not from what production feeds it."
+  },
+  {
+   "commit": "078c228",
+   "date": "2026-09-11",
+   "found_by": "review",
+   "error": "Failed network calls were counted as 'not found', in the direction that supported the conclusion."
+  },
+  {
+   "commit": "c626ae0",
+   "date": "2026-09-14",
+   "found_by": "owner",
+   "error": "A feature chosen on two shows measured recording quality, not speech; the owner heard it on the clips."
+  },
+  {
+   "commit": "e2a45c7",
+   "date": "2026-09-15",
+   "found_by": "review",
+   "error": "The preview that authorized a change used a rule production does not use: 9 of 406 segments became 3 of 430 rows."
+  },
+  {
+   "commit": "7212a66",
+   "date": "2026-09-15",
+   "found_by": "review",
+   "error": "The corrected preview still skipped four production passes and understated the loss."
+  },
+  {
+   "commit": "59d9e48",
+   "date": "2026-09-15",
+   "found_by": "real_data",
+   "error": "Every measurement had been made on the short-file path; every real show takes the long-file path."
+  },
+  {
+   "commit": "8f12af1",
+   "date": "2026-09-20",
+   "found_by": "owner",
+   "error": "A check scored recordings that no longer existed and reported a pass."
+  },
+  {
+   "commit": "c5b0bce",
+   "date": "2026-09-22",
+   "found_by": "agent",
+   "error": "The audit over-reported defects in three ways, among them a fuzzy match on a one-letter word."
+  },
+  {
+   "commit": "08cd0a5",
+   "date": "2026-09-29",
+   "found_by": "agent",
+   "error": "Two different defects were counted as one: a late block start was flagged although the host was audibly speaking."
+  },
+  {
+   "commit": "ba98058",
+   "date": "2026-10-08",
+   "found_by": "agent",
+   "error": "Two trials never ran: the worker had started before the commits it was meant to measure."
+  }
+ ]
+}

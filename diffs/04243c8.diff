@@ -1,0 +1,625 @@
+--- old/tooling/verify_text_properties.py
++++ fix/tooling/verify_text_properties.py
+@@ -820,79 +820,276 @@
+                raw=None)
+ 
+ 
++from collections import Counter  # noqa: E402
++
++from app.pipeline.tracks import _norm as _tnorm  # noqa: E402
++from app.pipeline.tracks import song_key as _song_key  # noqa: E402
++
++# The collisions the SPEC-0032 reviews found: a GENERIC title two artists share ("Intro"), one
++# artist's two songs, numbered parts by two artists ("Part 1"), and Delta playing Alpha's songs
++# (as Bruce Brubaker plays Glass's *Opening*).
++_DENSE_SONGS = {"Alpha": ["Red Door", "Blue Sky", "Intro"],
++                "Beta": ["Green Field", "Intro", "Part 1"],
++                "Gamma": ["Black Sea", "Part 1", "Part 2"], "Delta": ["Red Door", "Blue Sky"]}
++_DENSE_ALL = ("Alpha", "Beta", "Gamma", "Delta")
++_MIN_HEARD = 0.33
++
++
++def _song(m) -> tuple:
++    """The test's own song identity: artist + whole title (no number dropped)."""
++    return _tnorm(m.artist), _song_key(m.title)
++
++
++def _variant(m, song) -> bool:
++    """Another label of `song`: its artist under another title, or its title by another."""
++    k = _song(m)
++    return k != song and (k[0] == song[0] or k[1] == song[1])
++
++
+ @st.composite
+-def _probes(draw):
+-    """Dense probes of one block in time order: a few artists, two titles each, gaps (None)."""
++def _probes(draw, artists=_DENSE_ALL):
++    """Dense probes of one block in time order: a few artists, their songs, gaps (None)."""
+     out = []
+     for i in range(draw(st.integers(min_value=0, max_value=30))):
+         if draw(st.integers(min_value=0, max_value=5)) == 0:
+             out.append(None)
+             continue
+-        out.append(_wm(10.0 * i, draw(st.sampled_from(["A", "B", "C"])),
+-                       draw(st.sampled_from(["x", "y"]))))
++        a = draw(st.sampled_from(list(artists)))
++        out.append(_wm(10.0 * i, a, draw(st.sampled_from(_DENSE_SONGS[a]))))
+     return out
+ 
+ 
+-def _longest_runs(probes) -> dict:
+-    runs, cur, n = {}, None, 0
++@st.composite
++def _led_probes(draw):
++    """A block Alpha's *Red Door* leads: every other probe is Alpha's, the rest drawn freely."""
++    out = []
++    for i in range(draw(st.integers(min_value=6, max_value=30))):
++        if i % 2 == 0 or draw(st.booleans()):
++            out.append(_wm(10.0 * i, "Alpha", "Red Door"))
++        elif draw(st.integers(min_value=0, max_value=3)) == 0:
++            out.append(None)
++        else:
++            a = draw(st.sampled_from(list(_DENSE_ALL)))
++            out.append(_wm(10.0 * i, a, draw(st.sampled_from(_DENSE_SONGS[a]))))
++    return out
++
++
++@st.composite
++def _segue_probes(draw):
++    """Song one, then song two for 3+ probes — often a VARIANT of it (same artist, or same
++    title by another) — and maybe a stray probe of song one at either end (review round 2)."""
++    pairs = [(a, t) for a, ts in _DENSE_SONGS.items() for t in ts]
++    one = draw(st.sampled_from(pairs))
++    two = draw(st.sampled_from([p for p in pairs if p != one]))
++    # Song two may be heard under a second label too, and its runs broken by no-matches every
++    # third probe (review round 3: run-length rules are blind to both).
++    three = (two[0], two[1] + " (Live)")
++    middle = [two if k % 2 == 0 or not draw(st.booleans()) else three
++              for k in range(draw(st.integers(3, 12)))]
++    if draw(st.booleans()):
++        middle = [p for k, p in enumerate(middle) for p in ([p, None] if k % 2 else [p])]
++    seq = [one] * draw(st.integers(1, 12)) + middle
++    if draw(st.booleans()):
++        seq.append(one)
++    if draw(st.booleans()):
++        seq.insert(0, one)
++    return [None if p is None or draw(st.integers(0, 7)) == 0 else _wm(10.0 * i, *p)
++            for i, p in enumerate(seq)]
++
++
++_ANY_PROBES = st.one_of(_probes(), _led_probes(), _segue_probes())
++
++
++def _absorbed_ok(probes, song, m) -> bool:
++    """`m` is a variant of `song` lying between two NEIGHBOURING probes of it, in a stretch
++    holding no variant song more than twice and no more than 3 variant probes in all."""
++    at = [i for i, p in enumerate(probes) if p is not None and _song(p) == song]
++    i = next(k for k, p in enumerate(probes) if p is m)
++    left = [a for a in at if a < i]
++    right = [b for b in at if b > i]
++    if not _variant(m, song) or not left or not right:
++        return False
++    alt = Counter(_song(p) for p in probes[left[-1] + 1:right[0]]
++                  if p is not None and _variant(p, song))
++    return max(alt.values()) <= 2 and sum(alt.values()) <= 3
++
++
++@prop("settle_block: the verdict is ALL of one song's probes + its mislabels between them")
++@PROFILE
++@given(probes=_ANY_PROBES)
++def _p_settle_subset(probes):
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
++    if v is not None:
++        # The verdict's windows are the input probes (by start), relabelled to ONE label.
++        at = {m.start: m for m in probes if m is not None}
++        assert all(w.start in at for w in v), "a probe it was not given"
++        assert len({(w.title, w.artist) for w in v}) == 1, "a verdict with two labels"
++        own = _song(v[0])  # a mislabel sits between two of the song's probes: never first
++        assert any(_song(at[w.start]) == own for w in v), "labelled by a song it never heard"
++        theirs = {m.start for m in probes if m is not None and _song(m) == own}
++        assert theirs <= {w.start for w in v}, "left out probes of its own song"
++        for w in v:
++            c = at[w.start]
++            if _song(c) != own:
++                assert _absorbed_ok(probes, own, c), f"took in {c.artist} — {c.title} @{c.start}"
++
++
++@prop("settle_block: a song on 3+ consecutive probes is never erased, whatever surrounds it")
++@PROFILE
++@given(probes=_ANY_PROBES)
++def _p_settle_long_run(probes):
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
++    if v is None:
++        return
++    own = _song(v[0])
++    prev, n = None, 0
+     for m in probes:
+-        key = m.artist if m is not None else None
+-        n = n + 1 if key is not None and key == cur else 1
+-        cur = key
+-        if key is not None:
+-            runs[key] = max(runs.get(key, 0), n)
+-    return runs
+-
+-
+-@prop("settle_block: the verdict is probes from its input, one artist, one title")
+-@PROFILE
+-@given(probes=_probes())
+-def _p_settle_subset(probes):
+-    v = _settle(probes, 0.6, 3, 2)
++        cur = _song(m) if m is not None else None
++        n = n + 1 if cur is not None and cur == prev else 1
++        prev = cur
++        assert cur is None or cur == own or n < 3, f"erased a {n}-probe run of {cur}"
++
++
++@prop("settle_block: the verdict's song is heard at least as often as any other song")
++@PROFILE
++@given(probes=_ANY_PROBES)
++def _p_settle_largest(probes):
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
+     if v is not None:
+-        assert v and all(any(m is p for p in probes) for m in v), "a probe it was not given"
+-        assert len({m.artist for m in v}) == 1, "two artists in one verdict"
+-        assert len({m.title for m in v}) == 1, "two titles in one verdict"
+-
+-
+-@prop("settle_block: an artist on 2+ consecutive probes is never erased by another's majority")
+-@PROFILE
+-@given(probes=_probes())
++        counts = Counter(_song(m) for m in probes if m is not None)
++        assert all(n <= len(v) for n in counts.values()), f"{len(v)} vs {counts.most_common(2)}"
++
++
++@prop("settle_block: another song on 2+ consecutive probes is erased only as a mislabel")
++@PROFILE
++@given(probes=_ANY_PROBES)
+ def _p_settle_segue(probes):
+-    v = _settle(probes, 0.6, 3, 2)
+-    if v is not None:
+-        winner = v[0].artist
+-        other = {k: n for k, n in _longest_runs(probes).items() if k != winner}
+-        assert all(n < 2 for n in other.values()), f"erased a run: {other}"
+-
+-
+-@prop("settle_block: no verdict below the majority share or the vote floor")
+-@PROFILE
+-@given(probes=_probes())
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
++    if v is None:
++        return
++    taken = {m.start for m in v}
++    prev = None
++    for m in probes:
++        cur = _song(m) if m is not None and m.start not in taken else None
++        assert cur is None or cur != prev, f"erased a run of {cur} at {m.start}"
++        prev = cur
++
++
++@prop("settle_block: no verdict below the vote floor, the heard floor, or the repeated share")
++@PROFILE
++@given(probes=_ANY_PROBES)
+ def _p_settle_threshold(probes):
+-    v = _settle(probes, 0.6, 3, 2)
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
+     if v is not None:
+         named = [m for m in probes if m is not None]
+-        n = sum(1 for m in named if m.artist == v[0].artist)
+-        assert n >= 3 and n / len(named) >= 0.6, f"{n} of {len(named)}"
+-
+-
+-@prop("contested_blocks: a subset of the blocks, each one-song long and holding 2+ artists")
++        taken = {m.start for m in v}
++        rest = [m for m in named if m.start not in taken]
++        reps = [m for m in rest if sum(1 for x in rest if _song(x) == _song(m)) >= 2]
++        assert len(v) >= 3 and len(v) >= _MIN_HEARD * len(named), f"{len(v)} of {len(named)}"
++        assert len(v) / (len(v) + len(reps)) >= 0.6, f"{len(v)} heard, {len(reps)} dissent"
++
++
++@prop("settle_block: an answer heard ONCE never changes the verdict (it is noise, SPEC-0032)")
++@PROFILE
++@given(probes=_ANY_PROBES, extra=st.integers(min_value=0, max_value=15))
++def _p_settle_noise(probes, extra):
++    # Every no-match becomes a different, never-repeated artist (Shazam's noise on quiet piano),
++    # and `extra` more of them follow the block. Without the heard floor: the floor is the one
++    # rule that is MEANT to count them.
++    noisy = [m if m is not None else _wm(10.0 * i, f"Noise {i}", f"Static {i}")
++             for i, m in enumerate(probes)]
++    noisy += [_wm(10.0 * (len(probes) + k), f"Tail {k}", f"Hiss {k}") for k in range(extra)]
++    before, after = _settle(probes, 0.6, 3, 2), _settle(noisy, 0.6, 3, 2)
++    assert (before is None) == (after is None), f"noise flipped the verdict: {before} -> {after}"
++    if before is not None:
++        assert before == after, "noise changed the song"
++
++
++@st.composite
++def _stage_rows(draw):
++    """music stage `metrics`, newest first: recognizing rows (with n_calls) and the others."""
++    rows = []
++    for _ in range(draw(st.integers(min_value=0, max_value=6))):
++        kind = draw(st.sampled_from(["run", "reused", "none", "disabled"]))
++        if kind == "run":
++            rows.append({"n_calls": draw(st.integers(0, 60)),
++                         **{k: draw(st.integers(0, 3)) for k in
++                            draw(st.sets(st.sampled_from(["n_errors", "contested_errors",
++                                                          "segue_errors"])))}})
++        else:
++            rows.append({"reused": {"reused_tracks": 9}, "none": None,
++                         "disabled": {"enabled": False}}[kind])
++    return rows
++
++
++@prop("last_recognition_degraded: rows that made no Shazam calls never change the answer")
++@PROFILE
++@given(rows=_stage_rows(), junk=_stage_rows())
++def _p_degraded_skips_reuse_rows(rows, junk):
++    from app.pipeline.stages.music import last_recognition_degraded, recognition_degraded
++
++    quiet = [r for r in junk if not (r and "n_calls" in r)]
++    first = next((r for r in rows if r and "n_calls" in r), None)
++    want = bool(first) and recognition_degraded(first)
++    assert last_recognition_degraded(rows) == want
++    assert last_recognition_degraded(quiet + rows) == want, "a non-recognizing row decided it"
++
++
++@prop("settle_block: a song heard by under a third of the matched probes never wins (the floor)")
++@PROFILE
++@given(n_votes=st.integers(min_value=3, max_value=8),
++       n_noise=st.integers(min_value=0, max_value=24), seed=st.randoms(use_true_random=False))
++def _p_settle_floor(n_votes, n_noise, seed):
++    # A few probes of one song among many answers heard once: the singletons do not dilute the
++    # share, so only the floor stops three votes deciding a 300-s block (loss beats invention).
++    kinds = ["X"] * n_votes + [f"Noise {k}" for k in range(n_noise)]
++    seed.shuffle(kinds)
++    probes = [_wm(10.0 * i, k, "Song" if k == "X" else f"Static {i}") for i, k in enumerate(kinds)]
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
++    assert (v is not None) == (n_votes >= _MIN_HEARD * len(probes)), \
++        f"{n_votes} of {len(probes)}: {'settled' if v else 'not settled'}"
++
++
++@prop("settle_block: the winner's recording credited to another performer, inside it, still wins")
++@PROFILE
++@given(probes=_led_probes(), mask=st.lists(st.booleans(), min_size=30, max_size=30))
++def _p_settle_cover(probes, mask):
++    v = _settle(probes, 0.6, 3, 2, _MIN_HEARD)
++    assume(v is not None and _song(v[0]) == ("alpha", "red door"))
++    at = [i for i, m in enumerate(probes) if m is not None and _song(m) == ("alpha", "red door")]
++    # Re-credit some INNER probes of the song to Delta, never two neighbours of the song in a
++    # row — the first and last stay Alpha's, and every Delta probe keeps Alpha on both sides.
++    pick: set[int] = set()
++    for j in range(1, len(at) - 1):
++        if mask[at[j]] and at[j - 1] not in pick:
++            pick.add(at[j])
++    assume(pick)
++    covered = [_wm(m.start, "Delta", m.title) if i in pick else m for i, m in enumerate(probes)]
++    assert _settle(covered, 0.6, 3, 2, _MIN_HEARD) is not None, "a misattributed probe vetoed it"
++
++
++@prop("contested_blocks: a subset of the blocks, each one-song long, holding 2+ artists or songs")
+ @PROFILE
+ @given(spans=st.lists(st.tuples(st.floats(min_value=0, max_value=5000),
+                                  st.floats(min_value=10, max_value=1500)),
+                        min_size=1, max_size=6),
+-       artists=st.lists(st.sampled_from(["A", "B", "C"]), min_size=1, max_size=40))
+-def _p_contested(spans, artists):
++       heard=st.lists(st.sampled_from([("A", "t"), ("B", "t"), ("A", "Piece 1"),
++                                       ("A", "Piece 5")]), min_size=1, max_size=40))
++def _p_contested(spans, heard):
+     blocks = [_Block(round(a, 2), round(a + d, 2)) for a, d in spans]
+     lo, hi = min(b.start for b in blocks), max(b.end for b in blocks)
+-    step = (hi - lo) / len(artists)
+-    matches = [_wm(lo + i * step, x, "t") for i, x in enumerate(artists)]
++    step = (hi - lo) / len(heard)
++    matches = [_wm(lo + i * step, a, t) for i, (a, t) in enumerate(heard)]
+     out = _contested(matches, blocks, 300.0)
+-    for b in out:
+-        assert b in blocks, "a block it was not given"
+-        assert b.end - b.start <= 300.0, f"a {b.end - b.start:.0f}-s block cannot be one song"
+-        assert len({m.artist for m in matches if b.start - 1.0 <= m.start < b.end}) >= 2
++    for b in blocks:
++        here = [m for m in matches if b.start - 1.0 <= m.start < b.end]
++        disputed = (len({m.artist for m in here}) >= 2
++                    or len({_song_key(m.title) for m in here}) >= 2)
++        if b in out:
++            assert b.end - b.start <= 300.0, f"a {b.end - b.start:.0f}-s block cannot be one song"
++            assert disputed, "contested with one artist and one song"
++        elif b.end - b.start <= 300.0:
++            assert not disputed, f"a disputed one-song block left alone: {here}"
+ 
+ 
+ # --------------------------------------------------------------------------------------
+--- old/worker/app/pipeline/stages/music.py
++++ fix/worker/app/pipeline/stages/music.py
+@@ -124,6 +124,34 @@
+         }
+         for r in (rows or [])
+     ]
++
++
++def recognition_degraded(metrics: dict | None) -> bool:
++    """Did a music stage row's recognition lose Shazam calls to errors (SPEC-0032)? Pure.
++
++    Reads the three error counters a recognizing run writes; rows from before 2026-11-18 have
++    only `n_errors`, which is still the main sweep's and still enough to say so."""
++    m = metrics or {}
++
++    def failed(v) -> bool:
++        try:
++            return float(v or 0) > 0
++        except (TypeError, ValueError):  # a counter that is not a number: assume the worst
++            return True
++
++    return any(failed(m.get(k)) for k in ("n_errors", "contested_errors", "segue_errors"))
++
++
++def last_recognition_degraded(metric_rows: list[dict | None]) -> bool:
++    """Was the newest music stage row that actually RECOGNIZED degraded? Pure.
++
++    `metric_rows` newest first. A row without `n_calls` did not call Shazam — the ADR-0031 reuse
++    branch (`reused_tracks`), music disabled, a decode error — so it says nothing about the
++    tracks it passed on, and the row before it is the one that made them."""
++    for m in metric_rows:
++        if m and "n_calls" in m:
++            return recognition_degraded(m)
++    return False
+ 
+ 
+ def _recognize_backoff_s(attempt: int, base: float, cap: float) -> float:
+@@ -413,14 +441,14 @@
+         # SPEC-0020 step 2c-2 (v2 only): a block whose windows named different records is
+         # probed again, densely, and one artist holding a clear majority becomes the block's
+         # identity — the phantom first windows (F4) go. No majority (a montage) changes nothing.
+-        settle = {"n_contested": 0, "n_settled": 0, "n_dense_calls": 0}
++        settle = {"n_contested": 0, "n_settled": 0, "n_dense_calls": 0, "n_errors": 0}
+         timeline = (stage_input.params or {}).get("pipeline_timeline") or s.pipeline_timeline
+         if timeline == "v2" and blocks:
+             matches, settle = await self._settle_contested(samples, s, blocks, matches)
+         # SPEC-0030 C: two songs sharing a block are cut where Shazam stops hearing one and
+         # starts hearing the other, not at the midpoint of windows 60+ s apart. The probes it
+         # adds are ordinary matches, so the tiling below reads them like any other window.
+-        segue = {"n_segues": 0, "n_calls": 0}
++        segue = {"n_segues": 0, "n_calls": 0, "n_errors": 0}
+         if blocks:
+             matches, segue = await self._refine_segues(samples, s, blocks, matches)
+         # ADR-0025 L1: persist RAW per-block tracks (no destructive cross-region same-title
+@@ -460,6 +488,14 @@
+             # SPEC-0030 C: segue gaps found and the bisection calls spent on them.
+             "segue_gaps": segue["n_segues"],
+             "segue_calls": segue["n_calls"],
++            "segue_errors": segue["n_errors"],
++            # SPEC-0032: ANY probe of the three passes that raised after its retries. The job
++            # still finishes (best-effort), but its tracks are not what a working network gives,
++            # and `runner._reuse_music_tracks` reads this to recognize fresh next time instead
++            # of freezing the outage in (ADR-0031).
++            "recognition_degraded": recognition_degraded(
++                {"n_errors": stats["n_errors"], "contested_errors": settle["n_errors"],
++                 "segue_errors": segue["n_errors"]}),
+             # WHICH discriminator ran, not whether the feature is configured: "ready" vs
+             # "missing-weights" is the difference between "the model judged every run and
+             # dropped none" and "the weights were never fetched on this worker", and the
+@@ -505,7 +541,10 @@
+         6-12 calls each. A block's edges are never moved — only its identity is decided.
+         """
+         sr = _SAMPLE_RATE
+-        info = {"n_contested": 0, "n_settled": 0, "n_dense_calls": 0}
++        # `n_errors`: probes that raised after their retries. Without it a block whose every
++        # dense probe failed (music_only 2026-10-12, DNS down) read `dense_calls 0` — the same
++        # row as "nothing to settle" — and kept its phantom silently (SPEC-0032).
++        info = {"n_contested": 0, "n_settled": 0, "n_dense_calls": 0, "n_errors": 0}
+         step = float(s.music_contested_step_s)
+         win = float(s.music_window_seconds)
+         out = list(matches)
+@@ -520,9 +559,11 @@
+             # would silently turn every probe into a gap if the rounding ever changed).
+             dense, st = await self._probe_slots(samples, s, starts)
+             info["n_dense_calls"] += st["n_calls"]
++            info["n_errors"] += st["n_errors"]
+             verdict = settle_block(dense, float(s.music_contested_majority),
+                                    int(s.music_contested_min_votes),
+-                                   int(s.music_contested_veto_run))
++                                   int(s.music_contested_veto_run),
++                                   float(s.music_contested_min_heard))
+             if verdict is None:
+                 continue
+             info["n_settled"] += 1
+@@ -541,7 +582,7 @@
+         which is never wider than the midpoint it replaces. Capped per gap and per show.
+         Measured with real calls on all 12 corpus shows before this was written (SPEC-0030).
+         """
+-        info = {"n_segues": 0, "n_calls": 0}
++        info = {"n_segues": 0, "n_calls": 0, "n_errors": 0}
+         if int(s.music_boundary_max_probes) <= 0:
+             return matches, info
+         win = float(s.music_window_seconds)
+@@ -554,8 +595,9 @@
+                 t = next_segue_probe(a, b, win, min_gap)
+                 if t is None or info["n_calls"] >= int(s.music_boundary_max_calls):
+                     break
+-                slots, _st = await self._probe_slots(samples, s, [int(t * _SAMPLE_RATE)])
++                slots, st = await self._probe_slots(samples, s, [int(t * _SAMPLE_RATE)])
+                 info["n_calls"] += 1
++                info["n_errors"] += st["n_errors"]
+                 m = slots[0] if slots else None
+                 if m is not None and same_song(m.title, m.artist, *gap.a_song):
+                     a = t
+--- old/worker/app/pipeline/tracks.py
++++ fix/worker/app/pipeline/tracks.py
+@@ -6,7 +6,7 @@
+ import re
+ from collections import Counter
+ from collections.abc import Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ 
+ import numpy as np
+ 
+@@ -25,8 +25,8 @@
+ 
+     NOT a song identity on its own (SPEC-0030 B): "Bloody" and "Bloody Well Right" share it,
+     and on REC-8558e656 that made The Golinski Brothers and Supertramp one run. Identity is
+-    `same_song`; this survives as half of it, and for `settle_block`, which compares titles
+-    of ONE artist only."""
++    `same_song`; this survives for the older readers that still compare first words
++    (`settle_block` no longer does — SPEC-0032)."""
+     toks = [t for t in _norm(title).split() if t not in _ARTICLES]
+     return toks[0] if toks else ""
+ 
+@@ -115,53 +115,131 @@
+     Only a block that can be ONE song (`max_s`): a block of continuous music holds a whole
+     set of them and names many artists because it should — the music-only show's six such
+     blocks (up to 1463 s) cost 430 dense calls in v2h for nothing (/code-review, 2026-10-07).
++
++    One artist naming two SONGS is contested too (SPEC-0032): Shazam alternates *Metamorphosis 1*
++    and *5* over one Glass piece, and three windows' majority flips with the probe grid.
+     """
+     require(SongBlock, blocks, "contested_blocks(blocks=)")
+     out = []
+     for b in blocks:
+         if b.end - b.start > max_s:
+             continue
+-        names = {_norm(m.artist) for m in matches if b.start - 1.0 <= m.start < b.end and m.artist}
+-        if len(names) >= 2:
++        here = [m for m in matches if b.start - 1.0 <= m.start < b.end]
++        names = {_norm(m.artist) for m in here if m.artist}
++        songs = {song_key(m.title) for m in here if m.title} - {""}
++        if len(names) >= 2 or len(songs) >= 2:
+             out.append(b)
+     return out
+ 
+ 
++def _dense_song(m: WindowMatch) -> tuple[str, str]:
++    """A dense probe's SONG: its artist and its whole title (`song_key`). Exact — an
++    equivalence, so grouping does not depend on probe order. Never a trailing number dropped:
++    *Symphony No. 5* then *No. 9* are two works (/code-review)."""
++    return _norm(m.artist), song_key(m.title)
++
++
++def _longest_runs(dense: Sequence[WindowMatch | None]) -> dict[tuple[str, str], int]:
++    """Longest run of consecutive probes per song (None, or another song, breaks a run)."""
++    out: dict[tuple[str, str], int] = {}
++    prev, n = None, 0
++    for m in dense:
++        key = _dense_song(m) if m is not None else None
++        n = n + 1 if key is not None and key == prev else 1
++        prev = key
++        if key is not None:
++            out[key] = max(out.get(key, 0), n)
++    return out
++
++
+ def settle_block(dense: list[WindowMatch | None], min_share: float, min_votes: int,
+-                 veto_run: int) -> list[WindowMatch] | None:
++                 veto_run: int, min_heard: float = 0.0) -> list[WindowMatch] | None:
+     """The dense probes' verdict on a contested block, or None when there is none. Pure.
+ 
+-    One artist holding at least `min_share` of the matched probes (and at least `min_votes` of
+-    them) IS the block: the probes of its most frequent title are returned, so the block becomes
+-    one track. Anything less — a montage of snippets (rock120 3347 s: MC5, Stooges, New York
+-    Dolls, The Clash, no majority) — returns None and the production windows stand. Measured
+-    before code with real calls (`tooling/probe_contested_blocks.py`): Pierre Bastien 12 of 12,
+-    Girlfrendo 10 of 11, both the owner's labels.
++    One SONG heard by at least `min_share` of the probes that gave a repeated answer (and by at
++    least `min_votes`, and `min_heard` of all matched probes) IS the block: its probes are
++    returned, so the block becomes one track. Anything less — a montage of snippets (rock120
++    3347 s: MC5, Stooges, New York Dolls, The Clash, no majority) — returns None and the
++    production windows stand. Measured before code with real calls
++    (`tooling/probe_contested_blocks.py`): Pierre Bastien 12 of 12, Girlfrendo 10 of 11, both the
++    owner's labels — one title each, so counting songs instead of artists keeps them.
+ 
+     A SEGUE is not a dispute: two real songs with no energy gap between them are one block, and
+-    a 65/35 majority would erase the second. So any other artist named by `veto_run`
+-    CONSECUTIVE probes (`dense` in time order, None = no match, which breaks a run) vetoes the
+-    verdict. A lone dissenting probe — Jah levi, the phantom — does not (/code-review,
+-    2026-10-07).
++    a 65/35 majority would erase the second. So any other song on `veto_run` CONSECUTIVE probes
++    (`dense` in time order, None = no match, which breaks a run) vetoes the verdict — another
++    artist's, or the SAME artist's next track (*Help!* then *I Feel Fine*). A lone dissenting
++    probe — Jah levi, the phantom — does not (/code-review, 2026-10-07).
++
++    SPEC-0032, from exotica, after two review rounds:
++    - A VARIANT of the leader — its artist under another title (Glass's *Metamorphosis 1*,
++      *Metamorphosis: …Five* inside *Metamorphosis 5*), or its title under another artist
++      (Bruce Brubaker's *Opening* inside Glass's *Opening*) — is the leader's recording
++      mislabelled when it sits BETWEEN two neighbouring probes of the leader and that stretch
++      holds no variant song more than `veto_run` times and no more than `veto_run + 1` variant
++      probes in all. Then it votes for the leader. Anywhere else it is a
++      song of its own: *Intro* by B for seven probes after *Intro* by A is a segue even with one
++      stray A after it, and a clean handover from *Symphony No. 5* to *No. 9* is two works.
++    - An answer heard ONCE (a singleton song) is noise: with 20-s windows every 10 s it covered
++      < 30 s of audio. It does not dilute the share (exotica's quiet *Metamorphosis* drew nine of
++      them) and, one probe long, cannot veto. `min_heard` stops the reverse: three votes among
++      twelve singletons do not decide a block (loss beats invention).
+     """
+-    named = [m for m in dense if m is not None and m.artist]
++    named = [i for i, m in enumerate(dense)
++             if m is not None and m.artist and song_key(m.title)]
+     if len(named) < min_votes:
+         return None
+-    by_artist = Counter(_norm(m.artist) for m in named)
+-    artist, n = by_artist.most_common(1)[0]
+-    if n < min_votes or n / len(named) < min_share:
++    keep = set(named)  # a probe with no artist or no title is no evidence: a gap
++    clean = [m if i in keep else None for i, m in enumerate(dense)]
++    songs: dict[tuple[str, str], list[int]] = {}
++    for i in named:
++        songs.setdefault(_dense_song(clean[i]), []).append(i)
++
++    def variant_key(key: tuple[str, str], song: tuple[str, str]) -> bool:
++        """Another label of `song`: its artist under another title, or its title by another."""
++        return key != song and (key[0] == song[0] or key[1] == song[1])
++
++    def votes_for(song: tuple[str, str]) -> list[int]:
++        own = songs[song]
++        votes = set(own)
++        for a, b in zip(own, own[1:]):
++            # Between two NEIGHBOURING probes of the song: a variant there is its recording
++            # mislabelled — unless the stretch is long enough to be a song. COUNTED, not run
++            # length: a no-match or a second label breaks a run, and a two-minute middle song
++            # heard as [Y Y ·] x 4 has no run over 2 (/code-review, round 3). One variant song
++            # at most `veto_run` times, all variants at most `veto_run + 1` (exotica: *…One*,
++            # *1*, *…One* inside *Metamorphosis 5*).
++            gap = clean[a + 1:b]
++            alt = Counter(_dense_song(m) for m in gap
++                          if m is not None and variant_key(_dense_song(m), song))
++            if alt and max(alt.values()) <= veto_run and sum(alt.values()) <= veto_run + 1:
++                votes.update(a + 1 + j for j, m in enumerate(gap)
++                             if m is not None and variant_key(_dense_song(m), song))
++        return sorted(votes)
++
++    # The song with the most votes; dict order = first heard, so a tie goes to the earliest.
++    votes_of = {song: votes_for(song) for song in songs}
++    leader = max(votes_of, key=lambda k: len(votes_of[k]))
++    votes = votes_of[leader]
++    mine = set(votes)
++    rest = [i for i in named if i not in mine]
++    dissent = sum(1 for i in rest if len(songs[_dense_song(clean[i])]) >= 2)
++    if (len(votes) < min_votes or len(votes) < min_heard * len(named)
++            or len(votes) / (len(votes) + dissent) < min_share):
+         return None
+-    run, longest = ("", 0), {}
+-    for m in dense:
+-        key = _norm(m.artist) if m is not None and m.artist else ""
+-        run = (key, run[1] + 1 if key and key == run[0] else 1)
+-        if key:
+-            longest[key] = max(longest.get(key, 0), run[1])
+-    if any(n_run >= veto_run for key, n_run in longest.items() if key != artist):
++    others = [m if i not in mine else None for i, m in enumerate(clean)]
++    if any(n >= veto_run for n in _longest_runs(others).values()):
+         return None
+-    mine = [m for m in named if _norm(m.artist) == artist]
+-    title = Counter(_title_key(m.title) for m in mine).most_common(1)[0][0]
+-    return [m for m in mine if _title_key(m.title) == title]
++    # ONE label for the whole verdict — the song's own most frequent one. The tiling groups
++    # windows by `same_song`, so a verdict that kept *Metamorphosis: …One* beside *Metamorphosis
++    # 5* came back as four tracks in one block (SPEC-0032 gate). The block is decided; its
++    # mislabels are relabelled, never dropped (they are still the evidence of where it plays).
++    own = [clean[i] for i in votes if _dense_song(clean[i]) == leader]
++    label = Counter((m.title, m.artist) for m in own).most_common(1)[0][0]
++    canon = next(m for m in own if (m.title, m.artist) == label)
++    return [m if (m.title, m.artist) == label else
++            replace(m, title=canon.title, artist=canon.artist, album=canon.album,
++                    isrc=canon.isrc, raw=canon.raw)
++            for m in (clean[i] for i in votes)]
+ 
+ 
+ def _song_groups(matches: list[WindowMatch]) -> list[list[WindowMatch]]:

@@ -1,0 +1,154 @@
+--- old/tooling/verify_timeline_unit.py
++++ fix/tooling/verify_timeline_unit.py
+@@ -350,6 +350,66 @@
+                                "text": "Того Тэй живет у себя в Японии"}]) is mid)
+     later = [{"start": 120.0, "end": 123.0, "text": "Ну, а теперь Того Тэй живет у себя в Японии."}]
+     check("the same words said at ANOTHER moment touch nothing", trim_repeated(main, later) is main)
++
++
++def t13_host_over_music_offline(s) -> None:
++    """fmd2005's two shapes on a synthetic clock: the host talking 16 s over an outro, and a
++    27-s DJ break inside a region the segmenter left as music — and their counter-examples."""
++    from app.pipeline.stages.asr import deep_music_ranges, talk_spans, timeline_for
++
++    print("T13 a talky voice over the music: straddled edges and inner breaks (pure)")
++    music = {"segmentation": {"engine": "vad", "regions": [
++        {"start": 0.0, "end": 100.0}, {"start": 160.0, "end": 400.0}]}}
++    host = [{"start": 84.0, "end": 130.0, "speaker": 0},      # straddles the 100 s edge, 16 s
++            {"start": 250.0, "end": 277.0, "speaker": 0},     # 27 s inside region 160-400
++            {"start": 405.0, "end": 460.0, "speaker": 0}]
++    sp = talk_spans(music, host, 460.0, s)
++    first = next(x for x in sp if x["edge"] == 100.0)
++    check("a host turn straddling the edge from 16 s before it sets the onset",
++          first["start"] == 84.0, str(sp))
++    inner = [x for x in sp if x.get("inner")]
++    check("a 27-s host turn inside a region becomes an inner span",
++          [(x["start"], x["end"]) for x in inner] == [(250.0, 277.0)], str(sp))
++    edges, _nh = timeline_for(music, host, 460.0, s)
++    check("an inner span ends no track (not a talk onset)", 250.0 not in edges.talk_onsets,
++          str(edges.talk_onsets))
++    deep = deep_music_ranges(music, host, 460.0, s)
++    check("an inner span is never a no-host range",
++          not any(a < 277.0 and 250.0 < b for a, b in deep), str(deep))
++    singer = host + [{"start": 170.0, "end": 380.0, "speaker": 1}]  # mostly in music: not talky
++    sp2 = talk_spans(music, [{"start": 84.0, "end": 101.5, "speaker": 1},
++                             {"start": 101.5, "end": 130.0, "speaker": 0},
++                             {"start": 170.0, "end": 380.0, "speaker": 1}], 460.0, s)
++    check("a SINGER's turn straddling the edge sets nothing (only a talky voice does)",
++          next(x for x in sp2 if x["edge"] == 100.0)["start"] >= 100.0, str(sp2))
++    check("a singer's long turn inside a region is no inner span",
++          not any(x.get("inner") for x in talk_spans(music, singer[3:], 460.0, s)))
++    short = [{"start": 250.0, "end": 262.0, "speaker": 0},
++             {"start": 405.0, "end": 460.0, "speaker": 0}]
++    check("a host remark under 15 s inside a region is no inner span",
++          not any(x.get("inner") for x in talk_spans(music, short, 460.0, s)))
++
++
++def t14_host_over_music_live(c, shows, s) -> None:
++    """The two rules on the stored timelines of the whole corpus: fmd2005 moves five onsets
++    13-21 s back and gains one inner span; every other show's spans are byte-identical."""
++    from app.pipeline.stages.asr import talk_spans
++    from e2e_corpus import fetch
++
++    print("T14 straddled edges and inner breaks on the corpus (stored timelines)")
++    for sh in shows:
++        d = fetch(c, sh["recording_id"])
++        by = {r["name"]: r["data"] for r in c.table("pipeline_stages").select("name, data")
++              .eq("job_id", d["job"]["id"]).in_("name", ["music_recognition", "diarization"])
++              .execute().data}
++        sp = talk_spans(by.get("music_recognition") or {},
++                        (by.get("diarization") or {}).get("turns") or [],
++                        float(d["recording"]["duration_sec"]), s)
++        moved = sum(1 for x in sp if x["edge"] - x["start"] > float(s.timeline_onset_lead_s))
++        inner = sum(1 for x in sp if x.get("inner"))
++        want = (5, 1) if sh["key"] == "fmd2005" else (0, 0)
++        check(f"{sh['key']}: onsets reached back past the lead {moved}, inner spans {inner}",
++              (moved, inner) == want, f"want {want}")
+ 
+ 
+ def t3_merge(s) -> None:
+@@ -568,6 +628,7 @@
+     t9_contested_offline()
+     t10_arbiter_offline()
+     t12_repeats_offline()
++    t13_host_over_music_offline(s)
+     if "--live" in sys.argv:
+         with io.open(os.path.join(_ROOT, "tests", "corpus", "corpus.json"),
+                      encoding="utf-8") as f:
+@@ -578,6 +639,7 @@
+         t4_no_host(c, shows, s)
+         t6_track_edges_live(c, shows, s)
+         t8_arbiter_live(c, shows, s)
++        t14_host_over_music_live(c, shows, s)
+     else:
+         print("(T1, T2, T4 read the corpus from the live stack — run with --live)")
+     print("\nOK" if not FAILURES else f"\nFAILED: {FAILURES}")
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -694,8 +694,22 @@
+     starts within `timeline_onset_lead_s` before the edge or `timeline_onset_after_s` after it,
+     and the edge itself when there is none.
+ 
+-    Returns `[{"start": onset, "edge": music_end, "end": next_music_start}]`, time-ordered.
+-    Empty when the segmentation is absent (a non-`vad` engine): no classification, no spans.
++    Two further cases, both read off a TALKY speaker's turns (one who speaks mostly outside the
++    music — never a singer), both measured on fmd2005 (REC-0bfb5676) and on no other show of
++    the corpus (2026-10-07, every instance checked against the audio):
++      * a turn that STRADDLES the edge — begins up to `timeline_onset_straddle_max_s` before it
++        and runs on past it — is the host already talking over the outro, beyond the 10-s lead:
++        five spans there, 13-21 s each, every one holding speech the archive lacked («…хранили
++        положенную долю безумия…», «…венгерская цыганская группа Романо Дромс…»);
++      * a turn of at least `timeline_inner_turn_min_s` lying wholly inside a music region is a
++        DJ break the segmenter missed (talk over a bed). It becomes an `inner` span: decoded like
++        any other and kept off the no-host ranges, but NOT a track edge (the region goes on).
++        fmd2005 2715-2743 s: «…песня, открывающая последний альбом Sonic Youth…» was missing
++        and the rest («Группа Perlina, то есть одноименный альбом…») published as `sung_lyrics`.
++
++    Returns `[{"start": onset, "edge": music_end, "end": next_music_start}]` (an inner span also
++    carries `"inner": True`), time-ordered. Empty when the segmentation is absent (a non-`vad`
++    engine): no classification, no spans.
+     """
+     seg = (music_data or {}).get("segmentation") or {}
+     if (seg.get("engine") or "vad") != "vad" or "regions" not in seg:
+@@ -725,6 +739,9 @@
+                                                  for a, b in gaps)
+     speakers = {k for k, v in all_s.items() if v > 0 and talk_s.get(k, 0.0) / v >= 0.5}
+     starts = sorted(float(t["start"]) for t in turns or [] if t.get("speaker") in speakers)
++    mine = [(float(t["start"]), float(t.get("end") or t["start"])) for t in turns or []
++            if t.get("speaker") in speakers]
++    reach = float(settings.timeline_onset_straddle_max_s)
+     out: list[dict] = []
+     for (a, b), floor in zip(gaps, floors):
+         # Never earlier than the music before this span BEGAN. A region shorter than the lead
+@@ -732,9 +749,19 @@
+         # and both span decodes would publish the overlap (/code-review, 2026-10-04).
+         lo = max(a - lead, floor)
+         near = [t for t in starts if lo <= t <= a + after] if a > 0.0 else []
+-        onset = max(0.0, min(near)) if near else a
++        straddle = [t0 for t0, t1 in mine
++                    if max(a - reach, floor) <= t0 < a and t1 > a + 1.0] if a > 0.0 else []
++        onset = max(0.0, min(near + straddle)) if near or straddle else a
+         out.append({"start": round(onset, 3), "edge": round(a, 3), "end": round(b, 3)})
+-    return out
++    min_inner = float(settings.timeline_inner_turn_min_s)
++    for t0, t1 in mine:
++        if t1 - t0 < min_inner or not any(r0 + 1.0 <= t0 and t1 <= r1 - 1.0 for r0, r1 in regions):
++            continue
++        if any(t0 < sp["end"] and sp["start"] < t1 for sp in out):
++            continue
++        out.append({"start": round(t0, 3), "edge": round(t0, 3), "end": round(t1, 3),
++                    "inner": True})
++    return sorted(out, key=lambda sp: sp["start"])
+ 
+ 
+ def _span_words(text: str | None) -> list[str]:
+@@ -990,7 +1017,8 @@
+     spans = talk_spans(music_data, turns, duration, settings)
+     edges = TimelineEdges(
+         regions=tuple(MusicRegion(float(r["start"]), float(r["end"])) for r in seg["regions"]),
+-        talk_onsets=tuple(float(sp["start"]) for sp in spans))
++        # An inner span is talk over a bed: the region goes on past it, so it ends no track.
++        talk_onsets=tuple(float(sp["start"]) for sp in spans if not sp.get("inner")))
+     return edges, deep_music_ranges(music_data, turns, duration, settings, spans=spans)
+ 
+ 

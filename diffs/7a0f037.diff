@@ -1,0 +1,278 @@
+--- old/tooling/verify_speaker_clustering_unit.py
++++ fix/tooling/verify_speaker_clustering_unit.py
+@@ -117,7 +117,7 @@
+     print("\n2. the music filter itself (SPEC-0008)")
+     from types import SimpleNamespace
+ 
+-    from app.pipeline.chunked import speech_turn_indices, spread_labels
++    from app.pipeline.chunked import label_non_speech, speech_turn_indices
+ 
+     cfg = SimpleNamespace(reading_suppress_frac=0.60, speaker_music_filter_max_frac=0.80)
+ 
+@@ -125,11 +125,14 @@
+         return [{"start": a, "end": b} for a, b in spans]
+ 
+     # Two talk runs outside the music, one sung run inside it.
+-    t = turns_at([(0, 20), (100, 120), (50, 60)])
+-    md = {"segmentation": {"regions": [{"start": 40.0, "end": 90.0, "kind": "music"}]}}
++    # THREE speech turns, because the escape hatch needs three survivors to let the filter
++    # run at all — a fixture with two tripped the hatch and tested nothing.
++    t = turns_at([(0, 20), (100, 120), (130, 150), (50, 60)])
++    md = {"segmentation": {"engine": "vad", "regions": [
++        {"start": 40.0, "end": 90.0, "kind": "music"}]}}
+     keep, info = speech_turn_indices(t, md, cfg)
+     check("a turn inside a music region is dropped from the count",
+-          keep == [0, 1] and info["n_music_turns"] == 1, f"{keep} {info}")
++          keep == [0, 1, 2] and info["n_music_turns"] == 1, f"{keep} {info}")
+     check("and the drop is COUNTED, not silent",
+           info["music_turns_s"] == 10.0 and info["filter_applied"] is True, str(info))
+ 
+@@ -137,8 +140,9 @@
+     # the region by construction and the filter never sees it. This is the case that makes the
+     # design safe, so it is asserted rather than assumed.
+     t2 = turns_at([(0, 20), (45, 85), (100, 120)])
+-    md2 = {"segmentation": {"regions": [{"start": 40.0, "end": 45.0, "kind": "music"},
+-                                        {"start": 85.0, "end": 95.0, "kind": "music"}]}}
++    md2 = {"segmentation": {"engine": "vad", "regions": [
++        {"start": 40.0, "end": 45.0, "kind": "music"},
++        {"start": 85.0, "end": 95.0, "kind": "music"}]}}
+     keep2, info2 = speech_turn_indices(t2, md2, cfg)
+     check("a DJ break the segmenter EXCLUDED from a region survives the filter",
+           keep2 == [0, 1, 2] and info2["n_music_turns"] == 0, f"{keep2} {info2}")
+@@ -149,33 +153,60 @@
+     # TWO survivors on purpose: the first draft of this fixture left only one, so it tripped
+     # the OTHER hatch and the check passed for the wrong reason. 10 s of speech against 400 s
+     # of music is 97.6 % removed, well over the 80 % ceiling.
+-    t3 = turns_at([(0, 5), (10, 15), (100, 500)])
+-    md3 = {"segmentation": {"regions": [{"start": 90.0, "end": 600.0, "kind": "music"}]}}
++    t3 = turns_at([(0, 5), (10, 15), (20, 25), (100, 500)])
++    md3 = {"segmentation": {"engine": "vad", "regions": [
++        {"start": 90.0, "end": 600.0, "kind": "music"}]}}
+     keep3, info3 = speech_turn_indices(t3, md3, cfg)
+     check("removing most of the air-time ABANDONS the filter",
+-          keep3 == [0, 1, 2] and info3["filter_applied"] is False, f"{keep3} {info3}")
++          keep3 == [0, 1, 2, 3] and info3["filter_applied"] is False, f"{keep3} {info3}")
+     check("and says WHY", info3["filter_skipped"] == "most-of-the-air-time-is-music",
+           str(info3))
+ 
+-    t4 = turns_at([(0, 20), (50, 60), (70, 80)])
+-    md4 = {"segmentation": {"regions": [{"start": 40.0, "end": 90.0, "kind": "music"}]}}
++    t4 = turns_at([(0, 20), (50, 60), (70, 80), (55, 58)])
++    md4 = {"segmentation": {"engine": "vad", "regions": [
++        {"start": 40.0, "end": 90.0, "kind": "music"}]}}
+     keep4, info4 = speech_turn_indices(t4, md4, cfg)
+-    check("fewer than two survivors ABANDONS the filter",
+-          keep4 == [0, 1, 2] and info4["filter_skipped"] == "fewer-than-two-speech-turns",
++    # THREE, not two: `_estimate_labels` returns K=1 for n <= 2, so exactly two survivors
++    # would force the single-speaker collapse this hatch exists to prevent.
++    check("fewer than THREE survivors ABANDONS the filter",
++          keep4 == [0, 1, 2, 3] and info4["filter_skipped"] == "fewer-than-three-speech-turns",
+           f"{keep4} {info4}")
+ 
+-    keep5, info5 = speech_turn_indices(t, {"segmentation": {"regions": []}}, cfg)
++    # The ENGINE gate: the safety argument ("a DJ over a bed is outside a region by
++    # construction") is a property of `vad_music_regions` only. Under the structure chain a
++    # host over a bed routinely falls INSIDE a region, so the filter must not run at all.
++    keep6, info6 = speech_turn_indices(
++        t, {"segmentation": {"engine": "structure", "regions": [
++            {"start": 40.0, "end": 90.0, "kind": "music"}]}}, cfg)
++    check("the structure engine is NOT filtered, and says so",
++          keep6 == [0, 1, 2, 3] and info6["filter_skipped"] == "engine-not-vad", str(info6))
++
++    keep5, info5 = speech_turn_indices(t, {"segmentation": {"engine": "vad", "regions": []}}, cfg)
+     check("no music regions at all -> unchanged, and recorded as such",
+-          keep5 == [0, 1, 2] and info5["filter_skipped"] == "no-music-regions", str(info5))
+-
+-    print("\n4. every turn still carries a label (the timeline must not gain a hole)")
+-    lab = spread_labels(t, [0, 1], [0, 1])
+-    check("a filtered turn inherits its nearest kept neighbour's label",
+-          len(lab) == 3 and set(lab) <= {0, 1}, str(lab))
+-    check("and the filter can NEVER invent a speaker",
+-          set(lab) <= {0, 1}, str(lab))
++          keep5 == [0, 1, 2, 3] and info5["filter_skipped"] == "no-music-regions", str(info5))
++
++    print("\n4. the filtered turns get a label of their OWN, never the host's")
++    # The first version gave them their nearest kept neighbour's label — almost always the DJ
++    # announcing the song — and `classify_block_type` returns `host_speech` unconditionally for
++    # a block whose speaker is the host, BEFORE the inside-a-track test can run. So the song's
++    # lyrics published as the host speaking: defect C2, recreated by its own fix. Found by
++    # /code-review, 2026-09-16.
++    lab = label_non_speech(t, [0, 1, 2], [0, 1, 0])
++    check("a filtered turn does NOT inherit a speech label",
++          lab[3] not in (lab[0], lab[1], lab[2]), str(lab))
++    check("every turn still carries a label (no hole in the timeline)",
++          len(lab) == 4 and all(isinstance(x, int) for x in lab), str(lab))
++    check("exactly ONE extra label is introduced, whatever the labels were",
++          len(set(label_non_speech(t, [0, 1, 2], [5, 9, 5]))) == 3,
++          str(label_non_speech(t, [0, 1, 2], [5, 9, 5])))
+     check("with nothing filtered the labels pass through untouched",
+-          spread_labels(t, [0, 1, 2], [0, 1, 0]) == [0, 1, 0], str(lab))
++          label_non_speech(t, [0, 1, 2, 3], [0, 1, 0, 1]) == [0, 1, 0, 1], str(lab))
++    # The property, not the fixture: the spare label is new, and every kept turn keeps its own.
++    many = turns_at([(0, 5), (10, 15), (20, 25), (30, 35), (40, 45)])
++    out = label_non_speech(many, [0, 2, 4], [3, 3, 7])
++    check("kept turns keep their exact labels and only the gaps get the spare",
++          out[0] == 3 and out[2] == 3 and out[4] == 7 and out[1] == out[3] not in (3, 7),
++          str(out))
+ 
+     print("\n2. the refusals, which must hold whatever the clustering does")
+     one, _ = _estimate_labels(cluster(rng, a, 1, 0.3), MAX_K, MIN_SIL)
+--- old/worker/app/pipeline/chunked.py
++++ fix/worker/app/pipeline/chunked.py
+@@ -250,14 +250,24 @@
+     has 160 s of speech in 48 minutes) must not collapse to one speaker because nothing was left
+     to separate.
+     """
++    seg = (music_data or {}).get("segmentation") or {}
++    # ENGINE-GATED. The docstring's safety argument — "a DJ over a bed is outside a region by
++    # construction" — is a property of `vad_music_regions`, which builds regions as the
++    # COMPLEMENT of the talk runs that survived the discriminator. Under `segmentation_engine=
++    # structure` the regions come from energy plus ASR coverage minus a cue lexicon, and a host
++    # talking over a bed routinely falls INSIDE one; filtering there would remove real hosts
++    # from the count while the docstring asserted it could not. (/code-review, 2026-09-16.)
+     regions = [
+         (float(r["start"]), float(r["end"]))
+-        for r in (((music_data or {}).get("segmentation") or {}).get("regions") or [])
++        for r in (seg.get("regions") or [])
+         if (r.get("kind") or "music") == "music"
+-    ]
++    ] if seg.get("engine") == "vad" else []
+     total = sum(float(t["end"]) - float(t["start"]) for t in turns)
+     info = {"n_turns": len(turns), "n_music_turns": 0, "music_turns_s": 0.0,
+-            "filter_applied": False, "filter_skipped": "no-music-regions" if not regions else ""}
++            "filter_applied": False,
++            "filter_skipped": "" if regions else (
++                "engine-not-vad" if seg.get("engine") not in (None, "vad")
++                else "no-music-regions")}
+     if not regions or settings.reading_suppress_frac <= 0:
+         return list(range(len(turns))), info
+ 
+@@ -274,8 +284,12 @@
+             keep.append(i)
+     info["music_turns_s"] = round(dropped_s, 1)
+ 
+-    if len(keep) < 2:
+-        info["filter_skipped"] = "fewer-than-two-speech-turns"
++    # THREE, not two. `_estimate_labels` returns `[0]*n, k=1` for `n <= 2`
++    # (`diarization.py:179`), so exactly two survivors force the single-speaker collapse this
++    # hatch exists to prevent — and would record `filter_applied: True, k: 1` as if a decision
++    # had been made. (/code-review, 2026-09-16.)
++    if len(keep) < 3:
++        info["filter_skipped"] = "fewer-than-three-speech-turns"
+         return list(range(len(turns))), info
+     if total > 0 and dropped_s / total > settings.speaker_music_filter_max_frac:
+         info["filter_skipped"] = "most-of-the-air-time-is-music"
+@@ -284,28 +298,35 @@
+     return keep, info
+ 
+ 
+-def spread_labels(turns, keep, labels) -> list[int]:
+-    """Give every turn a label: the kept ones their own, the filtered ones their nearest kept
+-    neighbour's. Pure.
+-
+-    The filtered turns are singing and should win no ASR text anyway — `_assign_speakers` gives
+-    them ~1 s in practice — but they must still carry a label, because `_assign_speakers` scans
+-    the whole turn list by time overlap and a gap in it would hand their span to whichever
+-    speaker happens to reach across. Nearest-neighbour keeps the timeline continuous without
+-    inventing a speaker: it can only ever repeat a label that already exists.
++def label_non_speech(turns, keep, labels) -> list[int]:
++    """Kept turns get their cluster; filtered ones get ONE label of their own. Pure.
++
++    The filtered turns must still carry a label — `_assign_speakers` scans the whole turn list
++    by time overlap, and a hole in it would hand their span to whichever speaker reaches across.
++    The first version gave them their NEAREST KEPT NEIGHBOUR's label, which was wrong in a way
++    that reintroduced the defect this project exists to fix (found by /code-review, 2026-09-16):
++
++      * the nearest kept turn is almost always the DJ's announcement either side of the song, so
++        sung turns were stamped with the HOST's label;
++      * `reading.classify_block_type` returns `host_speech` UNCONDITIONALLY for a block whose
++        speaker is the host — the check sits BEFORE the `inside/dur >= frac` test and cannot be
++        reached past it. So the song's lyrics published as the host speaking. That is defect C2,
++        recreated by its own fix;
++      * and `_merge` builds one voice centroid per label from every turn, so those sung
++        embeddings were averaged into the host's published voiceprint — which then feeds
++        `match_speaker_hosts` and `merge_similar_speakers(host_merge_sim=0.85)`, where a
++        centroid pulled toward a backing vocal can cross the threshold and merge two real hosts.
++
++    One dedicated label fixes all three: the block is not the host, so the frac test runs and
++    tags it `sung_lyrics`; the centroid is built from sung turns only; and it cannot become the
++    host, because `pick_host` scores air-time OUTSIDE the track spans and this label is inside
++    them by construction.
+     """
+     if len(keep) == len(turns):
+         return [int(x) for x in labels]
+     by_idx = {i: int(lb) for i, lb in zip(keep, labels)}
+-    mids = [(0.5 * (float(turns[i]["start"]) + float(turns[i]["end"])), i) for i in keep]
+-    out: list[int] = []
+-    for i, t in enumerate(turns):
+-        if i in by_idx:
+-            out.append(by_idx[i])
+-            continue
+-        m = 0.5 * (float(t["start"]) + float(t["end"]))
+-        out.append(by_idx[min(mids, key=lambda p: abs(p[0] - m))[1]])
+-    return out
++    spare = (max(by_idx.values()) + 1) if by_idx else 0
++    return [by_idx.get(i, spare) for i in range(len(turns))]
+ 
+ 
+ def _merge(asr_out, diar_out, music_data, samples, settings):
+@@ -335,7 +356,7 @@
+             [embs[i] for i in keep], settings.diarization_max_speakers,
+             settings.diarization_min_silhouette
+         )
+-        labels = spread_labels(merged_turns, keep, labels)
++        labels = label_non_speech(merged_turns, keep, labels)
+         spk_info.update({"k": _info.get("k"), "silhouette": _info.get("silhouette")})
+         for t, lb in zip(merged_turns, labels):
+             t["speaker"] = int(lb)
+--- old/worker/app/pipeline/stages/music.py
++++ fix/worker/app/pipeline/stages/music.py
+@@ -419,6 +419,9 @@
+             # (a provisioning fact) can be read beside a per-job one.
+             "n_talk_runs": len(_talk_runs),
+             "n_talk_scored": sum(1 for r in _talk_runs if r["scored"]),
++            # Runs the discriminator JUDGED AND DROPPED as performing. Without it, a show whose
++            # every talk run was dropped looks identical to one where the model never ran.
++            "n_talk_dropped": sum(1 for r in _talk_runs if not r.get("kept", True)),
+             "recognition_skipped": _skip_recognition,
+             # WHICH discriminator ran, not whether the feature is configured: "ready" vs
+             # "missing-weights" is the difference between "the model judged every run and
+--- old/worker/app/pipeline/structure.py
++++ fix/worker/app/pipeline/structure.py
+@@ -739,16 +739,29 @@
+             # is additive, and it stays unvetted because nothing judged it.
+             r["d"] = d
+             r["scored"] = d is not None
+-            if d is None or d <= talk_music_margin:
++            r["kept"] = d is None or d <= talk_music_margin
++            if r["kept"]:
+                 kept.append(r)
+-        runs = kept
+-
++        # EVERY run considered is returned, each flagged `kept`. Returning only the survivors
++        # made `n_talk_scored` count survivors, so a show where the discriminator judged all 12
++        # runs and dropped all 12 recorded `0 scored` — byte-identical to a worker with no
++        # checkpoint. That is the false all-clear this field was added to remove.
++        # (/code-review, 2026-09-16.) The caller filters on `kept` for the islands.
++        return _regions_from(kept, total, min_music_s), runs
++
++    for r in runs:
++        r.setdefault("kept", True)
++    return _regions_from(runs, total, min_music_s), runs
++
++
++def _regions_from(talk, total_s: float, min_music_s: float) -> list[MusicRegion]:
++    """Music = the complement of the surviving talk runs. Pure."""
+     out: list[MusicRegion] = []
+     cursor = 0.0
+-    for r in runs:
++    for r in talk:
+         if r["start"] - cursor >= min_music_s:
+             out.append(MusicRegion(round(cursor, 2), round(r["start"], 2)))
+         cursor = max(cursor, r["end"])
+-    if total - cursor >= min_music_s:
+-        out.append(MusicRegion(round(cursor, 2), round(total, 2)))
+-    return out, runs
++    if total_s - cursor >= min_music_s:
++        out.append(MusicRegion(round(cursor, 2), round(total_s, 2)))
++    return out

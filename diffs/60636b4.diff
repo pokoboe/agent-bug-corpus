@@ -1,0 +1,177 @@
+--- old/shared/contracts/job.py
++++ fix/shared/contracts/job.py
+@@ -183,6 +183,7 @@
+     timeline_rejected_control: int | None = None  # spans whose decode failed the control: kept
+     timeline_arbitrated: int | None = None      # refused spans the two-grid oracle overruled
+     timeline_invented_dropped: int | None = None  # main-decode rows the oracle did not hear
++    timeline_retried: int | None = None  # span decodes tried again for uncovered voice
+     timeline_repeats_trimmed: int | None = None  # kept main rows cut where a span row repeats them
+     timeline_skipped: str | None = None         # "" when the pass ran; the reason when it did not
+     timeline_no_host: int | None = None         # step 2b: segments deep in a song, off the host
+--- old/tooling/e2e_corpus.py
++++ fix/tooling/e2e_corpus.py
+@@ -589,7 +589,7 @@
+               "timeline_n_spans", "timeline_n_decoded", "timeline_rows_replaced",
+               "timeline_rows_added", "timeline_rows_kept", "timeline_loops_dropped",
+               "timeline_rejected_control", "timeline_no_host", "timeline_arbitrated",
+-              "timeline_invented_dropped", "timeline_repeats_trimmed"):
++              "timeline_invented_dropped", "timeline_repeats_trimmed", "timeline_retried"):
+         if k in res:
+             m[f"H1.{k}"] = res[k]
+ 
+--- old/tooling/verify_timeline_unit.py
++++ fix/tooling/verify_timeline_unit.py
+@@ -605,6 +605,39 @@
+         finally:
+             asr._oracle_words = lambda *a_, **k_: []
+             _ = saved_oracle
++        # BEST OF N (v2n N175: one sampled decode of the opening came back as «ХХХХ…» and the
++        # paragraph was lost). A decoder that fails the first time and succeeds the second: the
++        # retry keeps the good attempt; with retries off, the loss is what gets published.
++        class _Flaky:
++            calls = 0
++
++            def transcribe(self, clip, **_kw):
++                _Flaky.calls += 1
++                if _Flaky.calls == 1:
++                    loop = [_W(" ххх", 0.5 + 0.3 * i, 0.7 + 0.3 * i) for i in range(8)]
++                    return [_Seg(loop)], None
++                return [_Seg([_W(" добрый", 1.0, 1.4), _W(" вечер", 1.5, 1.9),
++                              _W(" парни", 6.0, 6.4), _W(" девушки", 12.0, 12.5)])], None
++
++        voice = {"turns": [{"start": 0.5, "end": 13.0, "speaker": 0}]}
++        one = {"segmentation": {"engine": "vad", "regions": [{"start": 20.0, "end": 60.0}]}}
++        for retries, want in ((2, True), (0, False)):
++            _Flaky.calls = 0
++            asr._get_model = lambda: _Flaky()
++            cfg = s.model_copy(update={"timeline_span_retries": retries})
++            inf = asr.decode_talk_spans(samples, {"segments": []}, one, voice, cfg, "ru")
++            kept_text = " ".join(r["text"] for r in inf["segments"])
++            check(f"a decode that loses the voice is retried (retries={retries}) -> "
++                  f"{'kept' if want else 'lost'}",
++                  ("добрый" in kept_text) == want and (inf["retried"] == 1) == want,
++                  str(inf))
++        asr._get_model = lambda: model
++        loop_row = {"start": 0.5, "end": 3.0, "text": " ".join(["ххх"] * 7)}
++        cov_bad = asr.voice_cover([loop_row], voice["turns"], 0.0, 20.0, 6)
++        cov_good = asr.voice_cover([{"start": 1.0, "end": 12.5, "text": "добрый вечер парни"}],
++                                   voice["turns"], 0.0, 20.0, 6)
++        check("a loop covers no voice; real text covers it", cov_bad == 0.0 and cov_good > 0.9,
++              f"{cov_bad} {cov_good}")
+         # The review's loop filter, on the REAL oracle with a decoder that loops on every clip:
+         # both grids agree on the loop, and still only the real word is evidence.
+         class _Loop:
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -898,6 +898,36 @@
+     return oracle_agree(heard_a, heard_b, _same_stem)
+ 
+ 
++def voice_cover(rows: list[dict], turns: list[dict], a: float, b: float, min_run: int) -> float:
++    """The share of the voiced time in [a, b] that rows of real text cover. Pure.
++
++    Voiced time is the union of the diarization turns inside the window; a row covers its own
++    stretch plus a second either side (a turn holds the breaths between rows). A row that is
++    nothing but a decoder loop covers nothing — «ХХХХ…» is not the host. A window with less
++    than three voiced seconds counts as covered (nothing to lose).
++    """
++    def union(iv: list[tuple[float, float]]) -> list[list[float]]:
++        out: list[list[float]] = []
++        for p, q in sorted(iv):
++            if q <= p:
++                continue
++            if out and p <= out[-1][1]:
++                out[-1][1] = max(out[-1][1], q)
++            else:
++                out.append([p, q])
++        return out
++
++    voiced = union([(max(a, float(t["start"])), min(b, float(t.get("end") or t["start"])))
++                    for t in turns or []])
++    total = sum(q - p for p, q in voiced)
++    if total < 3.0:
++        return 1.0
++    said = union([(max(a, float(r["start"]) - 1.0), min(b, float(r["end"]) + 1.0))
++                  for r in rows if _span_words(strip_decoder_loop(r.get("text") or "", min_run))])
++    hit = sum(max(0.0, min(q, y) - max(p, x)) for p, q in voiced for x, y in said)
++    return hit / total
++
++
+ def trim_repeated(row: dict, span_rows: list[dict]) -> dict | None:
+     """A kept main-decode row with the stretch a span row already says cut away. Pure.
+ 
+@@ -1103,7 +1133,8 @@
+     """
+     info: dict = {"segments": None, "n_spans": 0, "n_decoded": 0, "rows_replaced": 0,
+                   "rows_added": 0, "rows_kept": 0, "loops_dropped": 0, "rejected_control": 0,
+-                  "arbitrated": 0, "invented_dropped": 0, "repeats_trimmed": 0, "skipped": "",
++                  "arbitrated": 0, "invented_dropped": 0, "repeats_trimmed": 0, "retried": 0,
++                  "skipped": "",
+                   "empty": []}
+     from app.pipeline.hallucinations import is_hallucination
+     turns = (diar_data or {}).get("turns") or []
+@@ -1121,6 +1152,7 @@
+         # applies: a decoder loop is not speech wherever it sits.
+         info["skipped"] = "no-talk-spans"
+     model = _get_model() if spans else None
++    min_run = int(settings.timeline_loop_min)
+     kept = list(original)
+     added: list[dict] = []
+     for ix, sp in enumerate(spans):
+@@ -1174,22 +1206,40 @@
+         clip = samples[int(a * sr):int(min(duration, b) * sr)]
+         if len(clip) < sr:
+             continue
+-        try:
+-            # The PRODUCTION decode, temperature fallback included. A first version pinned
+-            # temperature 0 (the span-decode gate's setting) and the e2e run caught what the gate
+-            # could not: with no fallback, N175's opening span decoded to nothing but the credit
+-            # line «Редактор субтитров А.Семкин Корректор А.Егорова», and the host's first 35 s
+-            # were replaced by it — WER 21.6 % -> 54.3 %.
+-            segs, _i = model.transcribe(
+-                clip, language=language, vad_filter=True,
+-                vad_parameters={"max_speech_duration_s": settings.whisper_max_speech_s},
+-                word_timestamps=True,
+-                condition_on_previous_text=settings.whisper_condition_on_previous_text,
+-                beam_size=settings.whisper_beam_size)
+-            rows = _rows_by_speaker(list(segs), turns, a, settings, f"t{ix}:")
+-        except Exception:  # noqa: BLE001 — a failed span keeps the main decode's rows
+-            continue
+-        rows = [r for r in rows if not is_hallucination(r["text"]) and not _is_credit(r["text"])]
++        # The PRODUCTION decode, temperature fallback included. A first version pinned
++        # temperature 0 (the span-decode gate's setting) and the e2e run caught what the gate
++        # could not: with no fallback, N175's opening span decoded to nothing but the credit
++        # line «Редактор субтитров А.Семкин Корректор А.Егорова», and the host's first 35 s
++        # were replaced by it — WER 21.6 % -> 54.3 %.
++        # BEST OF N. The fallback SAMPLES, so one decode of an unsure clip can fail outright:
++        # N175 0-40 s decoded four times gave «ХХХХ…» at 29 s and nothing before it once — the
++        # whole opening paragraph lost (v2n, WER 21.6 -> 50.8 %) — and the paragraph three
++        # times. So a decode that leaves the voiced time of its span uncovered (garbage gone)
++        # is tried again, and the attempt covering the most voice is kept.
++        rows, cover, tries = None, -1.0, 0
++        for _attempt in range(1 + max(0, int(settings.timeline_span_retries))):
++            try:
++                segs, _i = model.transcribe(
++                    clip, language=language, vad_filter=True,
++                    vad_parameters={"max_speech_duration_s": settings.whisper_max_speech_s},
++                    word_timestamps=True,
++                    condition_on_previous_text=settings.whisper_condition_on_previous_text,
++                    beam_size=settings.whisper_beam_size)
++                got_rows = _rows_by_speaker(list(segs), turns, a, settings, f"t{ix}:")
++            except Exception:  # noqa: BLE001 — a failed attempt; a failed span keeps main rows
++                continue
++            tries += 1
++            got_rows = [r for r in got_rows
++                        if not is_hallucination(r["text"]) and not _is_credit(r["text"])]
++            c = voice_cover(got_rows, turns, a, min(duration, b), min_run)
++            if c > cover:
++                rows, cover = got_rows, c
++            if cover >= float(settings.timeline_span_min_cover):
++                break
++        if rows is None:
++            continue
++        if tries > 1:
++            info["retried"] += 1
+         # SPEC-0012 part 2's guard (A11), which v1 fed from the onset repair: where the decode of
+         # this span heard NOTHING between the voice onset and its first word, the block's display
+         # anchor may not be pulled back into that span on the diarizer's word alone. Without it a

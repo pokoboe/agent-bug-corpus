@@ -1,0 +1,152 @@
+--- old/tooling/verify_bleed_unit.py
++++ fix/tooling/verify_bleed_unit.py
+@@ -6,7 +6,7 @@
+ 
+ import sys
+ 
+-from app.pipeline.reading import performance_bleed_flips
++from app.pipeline.reading import performance_bleed_flips, performance_voices
+ 
+ try:
+     sys.stdout.reconfigure(encoding="utf-8")
+@@ -82,4 +82,39 @@
+ flips5 = performance_bleed_flips(items5, [(120.0, 140.0)], HOST)
+ ok(flips5 == {2}, "bleed capped at max_bleed_s from the edge")
+ 
++# The REC-4e4faa37 shape: the band drowns the vocals, so the region has NO transcribed
++# items at all — the a-cappella intro is the only text the song gets. The singer voice
++# is accepted because it is never heard away from music anywhere in the show.
++spans_loud = [(648.0, 775.0), (837.0, 1155.0), (3100.0, 3400.0)]
++items_loud = [
++    it(603, 629, HOST),        # 0 host announces the song
++    it(635, 647, SINGER),      # 1 a-cappella intro (only text near this song)
++    it(647, 648, SINGER),      # 2 flush against the region start
++    it(900, 940, SINGER),      # 3 vocals transcribed inside a LATER song
++    it(3150, 3200, SINGER),    # 4 and another
++    it(3250, 3300, SINGER),    # 5
++    it(775, 790, HOST),        # 6 host resumes after the song
++]
++items_loud.sort(key=lambda x: x["t"])
++idx_intro = [i for i, x in enumerate(items_loud) if x["t"] in (635, 647)]
++flips_loud = performance_bleed_flips(items_loud, spans_loud, HOST)
++ok(all(i in flips_loud for i in idx_intro),
++   "silent region: intro flips on show-wide voice evidence")
++ok(not any(items_loud[i]["speaker"] == HOST for i in flips_loud), "host never flipped in fallback")
++
++# Hard negative for the fallback: a GUEST who also talks in the open studio is never a
++# performance voice, even when one of their lines happens to touch a region edge.
++items_guest = [
++    it(100, 160, GUEST),       # long studio conversation, far from any music
++    it(200, 260, GUEST),
++    it(640, 648, GUEST),       # touches the region edge
++    it(603, 629, HOST),
++]
++items_guest.sort(key=lambda x: x["t"])
++ok(performance_bleed_flips(items_guest, [(648.0, 775.0)], HOST) == set(),
++   "open-studio guest touching a region edge is not a performance voice")
++ok(performance_voices(items_guest, [(648.0, 775.0)], HOST) == set()
++   and performance_voices(items_loud, spans_loud, HOST) == {SINGER},
++   "performance_voices separates the singer cluster from a studio guest")
++
+ print(f"\nverify_bleed_unit: OK ({checks} checks)")
+--- old/worker/app/pipeline/reading.py
++++ fix/worker/app/pipeline/reading.py
+@@ -112,6 +112,42 @@
+             and float(item["end"]) - float(item["t"]) <= 1.5)
+ 
+ 
++def performance_voices(
++    items: list[dict],
++    track_spans: list[tuple[float, float]],
++    host: object | None,
++    *,
++    edge_s: float = 5.0,
++    min_share: float = 0.9,
++    min_items: int = 3,
++) -> set:
++    """Voices whose WHOLE presence in the show sits inside or flush against music.
++
++    Diarization lumps sung vocals into their own cluster(s) (the accepted D1
++    behaviour), so such a cluster is a performing voice, never a studio guest: a guest
++    talks *between* songs, in the open. This gives NEW-6 an evidence source for the
++    case where a region carries no transcribed vocals at all (the band drowns them
++    out) — REC-4e4faa37, where the a-cappella intro was the only text near the song.
++    Pure. `min_share` of the voice's items must be inside a region or within `edge_s`
++    of one, over at least `min_items` items.
++    """
++    stats: dict = {}
++    for it in items:
++        spk = it.get("speaker")
++        if spk is None or spk == host:
++            continue
++        t, end = float(it["t"]), float(it["end"])
++        # OVERLAP with the region widened by edge_s — an a-cappella intro starts before
++        # the region, so a containment test would wrongly call it "away from music".
++        near = any(t <= b + edge_s and end >= a - edge_s for a, b in track_spans)
++        total, hits = stats.get(spk, (0, 0))
++        stats[spk] = (total + 1, hits + (1 if near else 0))
++    return {
++        spk for spk, (total, hits) in stats.items()
++        if total >= min_items and hits / total >= min_share
++    }
++
++
+ def performance_bleed_flips(
+     items: list[dict],
+     track_spans: list[tuple[float, float]],
+@@ -133,8 +169,14 @@
+     region (>= min_inside items required). Pure; `items` = time-ordered speech items
+     [{t, end, speaker}] at any granularity (blocks or ASR segments). Returns the
+     indexes to flip host_speech -> sung_lyrics.
++
++    FALLBACK (REC-4e4faa37): a loud mix can leave a region with NO transcribed vocals
++    at all, so there is nothing to vote with. Then any voice that `performance_voices`
++    established as show-wide performance (never heard away from music) is accepted at
++    that region's edges — the a-cappella intro is often the only text the song gets.
+     """
+     flips: set[int] = set()
++    perf_voices = performance_voices(items, track_spans, host)
+     for a, b in track_spans:
+         by_spk: dict = {}
+         for it in items:
+@@ -142,11 +184,18 @@
+             spk = it.get("speaker")
+             if a <= mid <= b and spk is not None and spk != host:
+                 by_spk[spk] = by_spk.get(spk, 0) + 1
+-        if not by_spk:
++        performer = max(by_spk, key=by_spk.get) if by_spk else None
++        if performer is not None and by_spk[performer] < min_inside:
++            performer = None
++        if performer is None and not perf_voices:
+             continue
+-        performer = max(by_spk, key=by_spk.get)
+-        if by_spk[performer] < min_inside:
+-            continue
++
++        def accepts(spk, _performer=performer) -> bool:
++            """The performing voice for this region — the in-region vote when there is
++            one, else any show-wide performance voice."""
++            if spk is None or spk == host:
++                return False
++            return spk == _performer if _performer is not None else spk in perf_voices
+         # left of the region: walk backwards from the edge
+         edge = a
+         pending: list[int] = []
+@@ -157,7 +206,7 @@
+             if _is_fragment(it):  # transparent: never breaks the chain
+                 pending.append(i)
+                 continue
+-            if (it.get("speaker") != performer or edge - float(it["end"]) > gap_s
++            if (not accepts(it.get("speaker")) or edge - float(it["end"]) > gap_s
+                     or a - float(it["t"]) > max_bleed_s):
+                 break
+             flips.add(i)
+@@ -173,7 +222,7 @@
+             if _is_fragment(it):
+                 pending.append(i)
+                 continue
+-            if (it.get("speaker") != performer or float(it["t"]) - edge > gap_s
++            if (not accepts(it.get("speaker")) or float(it["t"]) - edge > gap_s
+                     or float(it["end"]) - b > max_bleed_s):
+                 break
+             flips.add(i)

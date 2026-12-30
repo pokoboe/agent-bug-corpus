@@ -1,0 +1,77 @@
+--- old/tooling/verify_gpu_lock_unit.py
++++ fix/tooling/verify_gpu_lock_unit.py
+@@ -9,6 +9,7 @@
+ import os
+ import subprocess
+ import sys
++import tempfile
+ import time
+ 
+ try:
+@@ -18,6 +19,8 @@
+ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ sys.path.insert(0, os.path.join(_ROOT, "worker"))
+ sys.path.insert(0, _ROOT)
++
++from filelock import FileLock, Timeout  # noqa: E402
+ 
+ from app.core.gpu import gpu_lock  # noqa: E402
+ 
+@@ -91,6 +94,37 @@
+     marks = asyncio.run(_two_coros())
+     check("two coroutines serialized", len(marks) == 2 and _intervals_disjoint(marks), str(marks))
+ 
++    print("3. cross-thread release frees the lock (regression: 2026-06-28 GPU wedge)")
++    # gpu_lock() acquires/releases the host filelock via asyncio.to_thread — i.e. on ARBITRARY
++    # thread-pool threads. With filelock's default (thread_local=True) the OS handle lives in a
++    # thread-local, so a release on a different thread than the acquire NO-OPs and the lock LEAKS,
++    # wedging every later gpu_lock() forever. Guard both the config and the behaviour.
++    import threading
++
++    from app.core.gpu import _GPU_FLOCK  # noqa: PLC0415
++
++    check("_GPU_FLOCK is NOT thread-local (else to_thread release leaks)",
++          _GPU_FLOCK.is_thread_local() is False)
++
++    # Behavioural check on an ISOLATED lockfile (NOT the shared host GPU lock — so a live worker
++    # mid-transcribe can't make this flap), built with the SAME thread_local setting as _GPU_FLOCK.
++    iso = os.path.join(tempfile.gettempdir(), "rt-gpu-threadlocal-regression.lock")
++    fl = FileLock(iso, thread_local=_GPU_FLOCK.is_thread_local())
++    t_acq = threading.Thread(target=fl.acquire)
++    t_acq.start()
++    t_acq.join()
++    t_rel = threading.Thread(target=fl.release)  # DIFFERENT thread than the acquire
++    t_rel.start()
++    t_rel.join()
++    probe = FileLock(iso, thread_local=False)
++    freed = True
++    try:
++        probe.acquire(timeout=1)
++        probe.release()
++    except Timeout:
++        freed = False
++    check("lock freed after a cross-thread release (no leak)", freed)
++
+     print()
+     if failures:
+         print(f"FAILED: {len(failures)} check(s): {failures}")
+--- old/worker/app/core/gpu.py
++++ fix/worker/app/core/gpu.py
+@@ -28,7 +28,16 @@
+ _GPU_LOCK = asyncio.Lock()  # within one worker process (event loop)
+ # Host-wide GPU lock — a fixed path so every worker process on the machine shares ONE lock.
+ _GPU_LOCKFILE = Path(tempfile.gettempdir()) / "radiotranscribe-gpu.lock"
+-_GPU_FLOCK = FileLock(str(_GPU_LOCKFILE))
++# thread_local=False is REQUIRED, not cosmetic: we acquire/release via ``asyncio.to_thread``
++# (below), which runs each call on an arbitrary thread-pool thread. filelock's DEFAULT
++# (thread_local=True) stores the OS file handle + the reentrancy counter in a THREAD-LOCAL, so a
++# release landing on a different pool thread than the acquire sees an empty context, no-ops, and
++# the OS lock LEAKS — wedging every later gpu_lock() forever (the GPU goes idle, jobs heartbeat
++# but never progress; see the 2026-06-28 wedge). With thread_local=False the handle/counter live
++# on the instance, shared across threads, so a cross-thread release frees the lock. SAFE because
++# the surrounding ``async with _GPU_LOCK`` serial: the whole acquire->yield->release runs under the
++# asyncio.Lock, so the counter only ever goes 0->1->0 within this process — no concurrent FLOCK use.
++_GPU_FLOCK = FileLock(str(_GPU_LOCKFILE), thread_local=False)
+ 
+ 
+ @contextlib.asynccontextmanager

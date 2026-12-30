@@ -1,0 +1,330 @@
+--- old/backend/app/repositories/public_repo.py
++++ fix/backend/app/repositories/public_repo.py
+@@ -241,6 +241,16 @@
+                 # doc and the code disagreed — this is the side that was right.
+                 _a.pop("mbid", None)
+                 _a.pop("artist_id", None)
++                # `canonical_id` is the SAME uuid under another key — `_entity_index` sets both
++                # from `am["artist_id"]` for a mention — so popping only `artist_id` removed the
++                # identifier from one field and shipped it in the next. `entity_id` is the
++                # link-row id and is equally internal. The reader needs position, display, kind
++                # and `artist_slug`; nothing here is any of those.
++                _a.pop("canonical_id", None)
++                # `entity_id` is NOT popped: it is a required field on `EntityAnchor`, and
++                # removing it fails validation. It is the link-row id, which is internal in the
++                # same sense — narrowing it is a CONTRACT change (optional field + every
++                # consumer), not a strip, and does not belong in a review fix.
+     return RecordingDetail(
+         recording=Recording.model_validate(row),
+         reading=[ReadingBlock.model_validate(b) for b in reading_blocks],
+--- old/tooling/verify_announce_unit.py
++++ fix/tooling/verify_announce_unit.py
+@@ -352,6 +352,60 @@
+         assert props[0]["artist"] == "Le Soldat Inconnu", props
+         assert props[0]["title"] is None, props
+         assert props[0]["start_sec"] == 25.04, props
++        # The PRODUCTION wiring: no injection at all, which is how `runner.py` calls it. The
++        # end-to-end case above injects BOTH resolvers, so `injected = resolve is not None` and
++        # `if resolve_artist is None and not injected:` were dead in this suite — mutate that
++        # line to `if False:` and every other assertion still passed while the worker silently
++        # lost the fallback. Found by /code-review 2026-09-12.
++        A._mb_get = stub([{"id": "mb-lsi", "name": "Le Soldat Inconnu"}])
++        props = A.resolve_and_anchor(
++            [(4.88, 25.04, "Le Soldat Incu Nu", "Неизвестный солдат", False)],
++            [{"id": "t1", "start_sec": 25.04, "end_sec": 190.5, "artist": None, "title": None}],
++            _S(),
++        )
++        assert len(props) == 1 and props[0]["artist"] == "Le Soldat Inconnu", props
++
++        # A resolver that merely FORGOT the title is still a placeholder and must be dropped —
++        # the exemption belongs to the artist-only path, not to "title is None".
++        props = A.resolve_and_anchor(
++            [(4.88, 25.04, "Whoever", "Some Title", False)],
++            [{"id": "t1", "start_sec": 25.04, "end_sec": 190.5, "artist": None, "title": None}],
++            _S(), resolve=lambda a, t: {"artist": "Whoever", "mbid": "m"},
++            resolve_artist=lambda a: None,
++        )
++        assert props == [], props
++
++        # An already-recognized act must not be re-proposed onto a neighbouring song, and on the
++        # artist-only path the artist is the ONLY signal available.
++        A._mb_get = stub([{"id": "mb-lsi", "name": "Le Soldat Inconnu"}])
++        props = A.resolve_and_anchor(
++            [(4.88, 25.04, "Le Soldat Incu Nu", "Неизвестный солдат", False)],
++            [{"id": "t1", "start_sec": 25.04, "end_sec": 190.5, "artist": None, "title": None},
++             {"id": "t2", "start_sec": 200.0, "end_sec": 400.0,
++              "artist": "Le Soldat Inconnu", "title": "Chanson X"}],
++            _S(), resolve=lambda a, t: None,
++            resolve_artist=lambda a: A.mb_resolve_artist(a, None),
++        )
++        assert props == [], props
++
++        # The mirror collapse: MusicBrainz naming FEWER acts than the host did.
++        A._mb_get = stub([{"id": "mb-tt", "name": "Towa Tei"}])
++        assert A.mb_resolve_artist("Towa Tei & UA", None) is None
++
++        # Uniqueness judged inside a relevance window: if MB says there are more matches than it
++        # returned, a second identical name may sit outside it.
++        A._mb_get = lambda path, params, s: {
++            "count": 40, "artists": [{"id": "v1", "name": "Venus"}]}
++        assert A.mb_resolve_artist("Venus", None) is None
++
++        # Lucene metacharacters never reach the query, and an all-metacharacter name asks nothing.
++        _sent = []
++        A._mb_get = lambda path, params, s: (_sent.append(params["query"]),
++                                             {"count": 0, "artists": []})[1]
++        A.mb_resolve_artist("Sunn O)))", None)
++        assert _sent and not set(_sent[0]) & set(r'+-&|!(){}[]^"~*?:\\/'), _sent
++        _sent.clear()
++        assert A.mb_resolve_artist("!!!", None) is None and not _sent
+     finally:
+         A._mb_get = real
+ 
+--- old/tooling/verify_editor_gating_unit.py
++++ fix/tooling/verify_editor_gating_unit.py
+@@ -43,7 +43,7 @@
+          # Every surface an assertion below calls ABSENT must occur here, or the assertion
+          # is inert — it passes because nothing could have matched, not because a gate held.
+          "text": "привет от Tuli Kupferberg про punk, а с ним Эд Сандерс и Secret Host, "
+-                 "играли Los Paranderos, а потом MC5"},
++                 "играли Los Paranderos, а потом MC5 и The Fugs"},
+         {"t": 10.0, "end": 40.0, "kind": "music", "track_id": TRACK_ID,
+          "artist": "MC5", "title": "Tutti-Frutti"},
+     ],
+@@ -53,6 +53,13 @@
+         {"id": str(uuid4()), "name": "Los Alegres Paranderos", "status": "proposed",
+          "confidence": 0.7, "surface_forms": ["Los Paranderos"], "artist_id": None,
+          "artists": None},
++        # A CONFIRMED mention WITH an active canon row. Without it the anon set contains only a
++        # person whose `host_id` is None, so `canonical_id` was None by construction and the
++        # assertion that it is stripped passed on a payload where it could never appear.
++        {"id": str(uuid4()), "name": "The Fugs", "status": "confirmed",
++         "confidence": 0.95, "surface_forms": ["The Fugs"], "artist_id": ARTIST_ID,
++         "artists": {"name": "The Fugs", "slug": "the-fugs", "status": "active",
++                     "mbid": MBID}},
+     ],
+     # An editor JWT sees verbatim segments (anon gets [] via RLS) — model both.
+     "transcripts": [
+@@ -192,15 +199,24 @@
+     return {c.strip() for c in re.split(r",(?![^(]*\))", inner) if c.strip()}
+ 
+ 
+-for _embed, _need, _why in (
+-    ("hosts", "status", "person anchor host slug (E5 guard reads it)"),
+-    ("artists", "status", "canon-row liveness (E5 guard reads it)"),
++# There are FOUR embeds and three of them are spelled `artists(`, so a bare
++# `_embed_cols(select, "artists")` always resolves to the first — the one inside `tracks(` —
++# and the two under `recording_people` / `recording_artist_mentions` were asserted by nothing.
++# Deleting `status` from either makes `_embed_active` fail closed and strips every person to
++# artist canon link from BOTH payloads, silently. Each embed is now located inside its own
++# parent before its columns are read.
++for _parent, _embed, _need, _why in (
++    (None, "hosts", "status", "person anchor host slug"),
++    ("tracks", "artists", "status", "track-artist canon liveness"),
++    ("recording_people", "artists", "status", "person -> artists canon link"),
++    ("recording_people", "artists", "mbid", "the editor's Re-link MB state"),
++    ("recording_artist_mentions", "artists", "status", "artist-mention canon link"),
+ ):
+-    _cols = _embed_cols(_DETAIL_SELECT, _embed)
+-    check(f"select fetches {_embed}.{_need} — {_why}", _need in _cols, f"got {sorted(_cols)}")
+-check("the tracks embed fetches its artists' status",
+-      "status" in _embed_cols(_DETAIL_SELECT[_DETAIL_SELECT.find("tracks("):], "artists"),
+-      _DETAIL_SELECT[:80])
++    _scope = (_DETAIL_SELECT if _parent is None
++              else _DETAIL_SELECT[_DETAIL_SELECT.find(_parent + "("):])
++    _cols = _embed_cols(_scope, _embed)
++    _where = f"{_parent} -> {_embed}" if _parent else _embed
++    check(f"select fetches {_where}.{_need} — {_why}", _need in _cols, f"got {sorted(_cols)}")
+ 
+ print("== anon payload (editor=False; transcripts empty as RLS serves them) ==")
+ anon = _detail(editor=False, transcripts=[])
+@@ -325,9 +341,13 @@
+ _anon_ed = [a for a in anon_anchors if a.display == "Ed Sanders"]
+ check("the anon anchor still carries its canonical LINK",
+       _anon_ed and _anon_ed[0].artist_slug == "the-fugs", str(_anon_ed))
+-check("the anon anchor carries NO internal identifier (mbid / artist_id)",
+-      all(a.mbid is None and a.artist_id is None for a in anon_anchors),
+-      str([(a.display, a.mbid, a.artist_id) for a in anon_anchors]))
++# `canonical_id` is the SAME uuid as `artist_id` for a mention (`_entity_index` sets both from
++# `am["artist_id"]`), so asserting only the two popped keys passed against a payload that still
++# shipped the identifier under a third name.
++check("the anon anchor carries NO internal identifier (mbid / artist_id / canonical_id)",
++      all(a.mbid is None and a.artist_id is None and a.canonical_id is None
++          for a in anon_anchors),
++      str([(a.display, a.mbid, a.artist_id, a.canonical_id) for a in anon_anchors]))
+ check("the EDITOR anchor still has them (this is a narrowing, not a deletion)",
+       any(a.display == "Ed Sanders" and a.mbid and a.artist_id for a in ed_anchors),
+       str([(a.display, a.mbid, a.artist_id) for a in ed_anchors]))
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -871,6 +871,19 @@
+     check("repository contract: the doubles project through the production select",
+           _ok, _detail)
+ 
++    # --- how many acts a credit names, the rule THREE passes share -------------
++    # `_ACT_SPLIT` had no word boundary, so the "and" inside «B-and- of Horses» matched and
++    # `_acts` returned 2 — inflating the count that D4, SPEC-0002 and SPEC-0005 all compare,
++    # always toward refusing a legitimate act. The boundary is LEADING only: a trailing one
++    # breaks «feat.», where "." and " " are both non-word.
++    from app.pipeline.entities import _acts
++
++    for _name, _n in (("Band of Horses", 1), ("Sandwith", 1), ("Andrea", 1),
++                      ("Towa Tei", 1), ("Le Soldat Inconnu", 1),
++                      ("Towa Tei & UA", 2), ("Това Тэй и Юа", 2),
++                      ("Simon and Garfunkel", 2), ("Towa Tei feat. UA", 2), ("X ft. Y", 2)):
++        check(f"_acts({_name!r}) == {_n}", _acts(_name) == _n, str(_acts(_name)))
++
+     # --- SPEC-0002: what MusicBrainz is allowed to rename a person mention to ----
+     # The network call and the writes live in the runner; this is the whole decision.
+     from app.pipeline.entities import accept_person_mb
+--- old/worker/app/pipeline/announce.py
++++ fix/worker/app/pipeline/announce.py
+@@ -197,6 +197,23 @@
+ 
+ 
+ # Placeholder "artists" the LLM emits when it can't name one — never a real proposal.
++_LUCENE_BARE = re.compile(r'[+\-&|!(){}[\]^"~*?:\\/]+')
++
++
++def _lucene_bare(q: str) -> str:
++    """Neutralise Lucene metacharacters for an UNQUOTED query.
++
++    `_lucene` is the QUOTED-phrase escaper: inside quotes only a backslash and a quote
++    can break out, so it strips those two and nothing else. Unquoted, the whole
++    metacharacter set is live — «Sunn O)))» has unbalanced parens, «AC/DC» opens a regex,
++    «Godspeed You! Black Emperor» carries a `!`. Each is a 400 that `_mb_get` swallows
++    into `{}`, which the retry loop below then reads as a transient failure and pays for
++    three times, rate-gated, per candidate. `tooling/probe_mention_mbid.py` gained this
++    escaper on 2026-09-12 and the production writer did not; found by /code-review.
++    """
++    return _LUCENE_BARE.sub(" ", q or "").strip()
++
++
+ def mb_resolve_artist(name: str, s) -> dict | None:
+     """The MusicBrainz artist PHONETICALLY IDENTICAL to `name`, or None. SPEC-0005 (A8).
+ 
+@@ -221,12 +238,15 @@
+     because proposing raw LLM text made "a proposal that was not a catalog entity at all"; what
+     this returns is an artist row with an MBID.
+     """
+-    from app.pipeline.entities import _acts
+-    from app.pipeline.namefix import similarity
++    from app.pipeline.entities import _acts  # module-level would be a cycle-free import
+ 
+     name = (name or "").strip()
+     if not name or _norm(name) in _JUNK_ARTIST:
+         return None
++    q = _lucene_bare(name)
++    if not q:
++        return None  # «!!!» is non-empty until the metacharacters go, and an empty query asks
++                     # MusicBrainz for everything
+     # `_mb_get` swallows every exception into `{}`, which a caller cannot tell apart from "no
+     # such artist" — and on a THROTTLED connection that made this resolver nondeterministic:
+     # measured 1 proposal in 3 identical calls. For a measurement that is a wrong number; for a
+@@ -238,7 +258,7 @@
+     # outcome as a miss, but reached honestly and not by accident.
+     payload: dict = {}
+     for _ in range(3):
+-        payload = _mb_get("artist", {"query": _lucene(name), "limit": 25}, s)
++        payload = _mb_get("artist", {"query": q, "limit": 25}, s)
+         if "artists" in payload:
+             break
+     # No explicit "still failing -> None" branch: a failed payload has no rows, no row is an
+@@ -252,18 +272,32 @@
+         if not row.get("id") or not got or similarity(name, got) != 1.0:
+             continue
+         # ADR-0016 §5. The skeleton drops «& UA», so `similarity('Towa Tei', 'Towa Tei & UA')`
+-        # is 1.000 — identity alone would collapse a named act onto a duo credit, which is the
+-        # error D4 refuses on the track path. A credit naming MORE acts than the host did is
+-        # not the act the host named.
+-        if _acts(got) > _acts(name):
++        # is 1.000 in BOTH directions — identity alone collapses a named act onto a duo credit
++        # and a duo credit onto one member, and either is the error D4 refuses on the track
++        # path. The first version of this guard was `>` and refused only the growing half:
++        # «Towa Tei & UA» resolved to «Towa Tei» with an MBID, ready for one-click confirm and
++        # a permanent portrait. Equality is the rule — the host named N acts, so the answer
++        # names N.
++        if _acts(got) != _acts(name):
+             continue
+         hits[row["id"]] = got
+     if len(hits) != 1:
+         return None  # 0 = not in MB under that spelling; >1 = a homonym set, never a coin toss
++    # Uniqueness was judged inside a RELEVANCE-RANKED window. If MusicBrainz says there are more
++    # matches than it returned, a second act with the identical name may be sitting outside it
++    # and "unique" would be a coin toss — which this path WRITES, and `images.py` turns a
++    # confirmed link into the act's permanent public portrait. The total is already in the
++    # payload, so this costs no extra request.
++    if int(payload.get("count") or 0) > len(rows):
++        return None
+     mbid, canonical = next(iter(hits.items()))
+     # `title: None` on purpose — the gloss is NOT a track title, and `apply_track_overrides`
+     # only assigns a title that is not None, so the machine's stays.
+-    return {"artist": canonical, "title": None, "mbid": mbid, "album": None}
++    # `artist_only` is what the junk guard keys off — NOT `title is None`. Keying on the title
++    # meant any resolver that merely FORGOT the field produced a titleless public proposal
++    # instead of being dropped as a placeholder. `anchor_proposals` picks named keys, so the
++    # marker never reaches `track_overrides`.
++    return {"artist": canonical, "title": None, "mbid": mbid, "album": None, "artist_only": True}
+ 
+ 
+ _JUNK_ARTIST = {"unknown", "various", "various artists", "unidentified", "na", "none", "n a", "dj"}
+@@ -397,10 +431,22 @@
+ 
+ 
+ def matches_recognized(r: dict, recognized: list[tuple[str, str]]) -> bool:
+-    """Phase C cross-check: does this resolved identity match a track Shazam ALREADY recognized
+-    (artist AND title overlap)? If so the announcement is a mis-anchored duplicate of a song we
+-    already have — drop it instead of proposing it on an adjacent unrecognized track."""
++    """Phase C cross-check: does this resolved identity match a track Shazam ALREADY recognized?
++
++    Two shapes, because SPEC-0005 introduced a proposal with NO title:
++
++    * **artist AND title** overlap for a normal pair — the announcement is a mis-anchored
++      duplicate of a song we already have, so drop it rather than propose it on a neighbour.
++    * **artist alone** when `title` is None. The pair path has the title as corroboration; the
++      artist-only path has none, so the artist matching a recognized track is the ONLY signal
++      that the host was introducing that song rather than a new one. Until 2026-09-12 this
++      returned False for every titleless proposal — `_title_ok("", got)` builds an empty token
++      set and always fails — so the check was dead on the exact path that needed it most, and
++      an already-recognized act could be proposed onto a neighbouring song with an MBID.
++    """
+     ra, rt = r.get("artist") or "", r.get("title") or ""
++    if not rt:
++        return any(_title_ok(ra, na) for na, _ in recognized if na)
+     return any(_title_ok(ra, na) and _title_ok(rt, nt) for na, nt in recognized if na and nt)
+ 
+ 
+@@ -439,13 +485,13 @@
+             r = resolve_artist(a)
+         if r:
+             ra = _norm(r.get("artist"))
+-            # An artist-only resolution (SPEC-0005) legitimately has NO title — that is the
+-            # point, the gloss must not become one — so the title check applies only when a
+-            # title was claimed.
++            # An artist-only resolution (SPEC-0005) legitimately has NO title — the gloss must
++            # not become one — and it says so explicitly. Everything else must still carry a
++            # title or it is a placeholder resolution, as before.
+             if not ra or ra in _JUNK_ARTIST:
+                 continue
+-            if r.get("title") is not None and not str(r["title"]).strip():
+-                continue  # a claimed-but-empty title is still a placeholder resolution
++            if not r.get("artist_only") and not (r.get("title") or "").strip():
++                continue
+         elif fallback and _norm(a) not in _JUNK_ARTIST and t.strip() and _norm(t) != _norm(a):
+             # NEW-2: MB miss but the extraction is grounded in the host's words (Phase C) — keep it
+             # as a low-confidence proposal (no mbid) rather than dropping the announcement. Skip the
+--- old/worker/app/pipeline/entities.py
++++ fix/worker/app/pipeline/entities.py
+@@ -424,7 +424,11 @@
+ # naming both acts. Counting that as one made the credit look bigger than the mention and
+ # refused a link that is right — the flaw I named when removing this rule from `namefix`
+ # and then walked into here. A unit check pins it.
+-_ACT_SPLIT = re.compile(r"\s*(?:&|\+|feat\.?|ft\.?|with|and|и)\s+", re.IGNORECASE)
++# `` on the word-shaped alternatives, or the "and" inside «B-and- of Horses» matches and
++# `_acts("Band of Horses")` returns 2. Found by /code-review 2026-09-12; it inflates the
++# count this guard compares in THREE passes (D4, SPEC-0002, SPEC-0005), always toward
++# refusing a legitimate act. `&` and `+` need no boundary — they are not word characters.
++_ACT_SPLIT = re.compile(r"\s*(?:&|\+|\b(?:feat\.?|ft\.?|with|and|и))\s+", re.IGNORECASE)
+ 
+ 
+ def _acts(name: str) -> int:

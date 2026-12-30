@@ -1,0 +1,112 @@
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -746,12 +746,13 @@
+     # NOTHING (`PersonMention` does not carry it; the anchors that do are editor-only).
+     from app.pipeline.entities import link_people_to_tracks
+ 
++    ACTIVE = {"status": "active"}
+     TRACKS = [
+-        {"id": "t1", "artist": "Pierre Bastien", "artist_id": "a-pb",
++        {"id": "t1", "artist": "Pierre Bastien", "artist_id": "a-pb", "artists": ACTIVE,
+          "start_sec": 100.0, "end_sec": 300.0, "match_windows": 3},
+-        {"id": "t2", "artist": "Towa Tei & UA", "artist_id": "a-tt",
++        {"id": "t2", "artist": "Towa Tei & UA", "artist_id": "a-tt", "artists": ACTIVE,
+          "start_sec": 400.0, "end_sec": 600.0, "match_windows": 3},
+-        {"id": "t3", "artist": "Wafir", "artist_id": None,
++        {"id": "t3", "artist": "Wafir", "artist_id": None, "artists": None,
+          "start_sec": 700.0, "end_sec": 900.0, "match_windows": 2},
+     ]
+     def person(name, aid=None):
+@@ -777,7 +778,18 @@
+     check("D4 a CONTESTED track does not give a phantom a biographer",
+           not link_people_to_tracks([person(PB)], TRACKS, contested=["t1"]), "t1 contested")
+ 
++    rejected = [dict(TRACKS[0], artists={"status": "rejected"})]
++    check("D4 a REJECTED canon row does not collect people",
++          not link_people_to_tracks([person(PB)], rejected), "artists.status=rejected")
++
++    # A track that does not carry the embed at all is refused, not waved through: a guard
++    # whose evidence is optional passes whenever the evidence goes missing.
++    no_embed = [{k: v for k, v in TRACKS[0].items() if k != "artists"}]
++    check("D4 a track with no canon status at all is refused, not assumed active",
++          not link_people_to_tracks([person(PB)], no_embed), "no artists embed")
++
+     homonyms = TRACKS + [{"id": "t4", "artist": "Pierre Bastien", "artist_id": "a-other",
++                          "artists": ACTIVE,
+                           "start_sec": 1000.0, "end_sec": 1100.0, "match_windows": 2}]
+     check("D4 two canon rows matching one name is a homonym - nobody is linked",
+           not link_people_to_tracks([person(PB)], homonyms), "two artist_ids")
+@@ -795,13 +807,21 @@
+                                   "entities_repo.py"), encoding="utf-8").read()
+     _fn = next(n for n in _ast.walk(_ast.parse(_repo_src))
+                if isinstance(n, _ast.FunctionDef) and n.name == "get_tracks")
++    # ONLY the arguments of the `.select(...)` call. Reading every string constant in the
++    # function instead lets the DOCSTRING answer the question: this docstring's whole subject
++    # is which columns are selected, and a maintainer listing them bare and comma-separated
++    # would silently satisfy the check while the select itself had dropped one. Verified by
++    # mutation — that exact edit turned this check green with `artist_id` missing.
+     _selected = {
+-        c.strip()
+-        for lit in (n.value for n in _ast.walk(_fn) if isinstance(n, _ast.Constant)
+-                    and isinstance(n.value, str))
+-        for c in lit.split(",")
+-        if c.strip() and " " not in c.strip()
++        c.strip().split("(")[0]
++        for call in _ast.walk(_fn)
++        if isinstance(call, _ast.Call) and isinstance(call.func, _ast.Attribute)
++        and call.func.attr == "select"
++        for a in call.args if isinstance(a, _ast.Constant) and isinstance(a.value, str)
++        for c in a.value.split(",")
++        if c.strip()
+     }
++    assert _selected, "no .select(...) literal found in get_tracks - the check is inert"
+     _this_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+     _fixture_keys = {
+         k.value
+--- old/worker/app/pipeline/entities.py
++++ fix/worker/app/pipeline/entities.py
+@@ -429,7 +429,11 @@
+     * only this RECORDING's track artists — the act was played here, so the host talking
+       about it is expected; the whole canon is not a candidate pool;
+     * only a track whose identity is NOT contested, or a phantom would acquire a biographer;
+-    * only a track already linked to an `active` canon row — this never creates canon;
++    * only a track already linked to an ACTIVE canon row — this never creates canon, and a
++      row F4 or a moderator rejected must not collect people either. The status is read from
++      the embedded `artists(status)`, and a track that does not carry it is refused: the
++      alternative is a guard that passes whenever its evidence goes missing, which is exactly
++      how `artist_id` came to be absent from the select for a whole commit;
+     * exactly ONE canon artist may match, or it is a homonym and nobody is linked;
+     * never where the person already has an `artist_id`: a moderator's choice outranks this;
+     * never onto a COLLABORATION credit. The first run linked «Тобо Тэй» to the canon row
+@@ -445,9 +449,11 @@
+         return len([x for x in re.split(r"\s*(?:&|\+|feat\.?|ft\.?|with|and)\s+",
+                                         name or "", flags=re.IGNORECASE) if x.strip()])
+ 
++    contested = set(contested)
+     pool = [
+         t for t in tracks
+-        if t.get("artist") and t.get("artist_id") and str(t.get("id")) not in set(contested)
++        if t.get("artist") and t.get("artist_id") and str(t.get("id")) not in contested
++        and ((t.get("artists") or {}).get("status") == "active")
+     ]
+     out = []
+     for p in people:
+--- old/worker/app/repositories/entities_repo.py
++++ fix/worker/app/repositories/entities_repo.py
+@@ -187,12 +187,14 @@
+         unit fakes carried both, so both passed green and did nothing on live rows. Spans
+         come along for the RC-4 person gate, which has to know where the songs are; the
+         `select_columns_cover_fixtures` check in `verify_entities_unit.py` is what keeps this
+-        list and the fakes from drifting apart again."""
++        list and the fakes from drifting apart again. `artists(status)` is embedded
++        rather than looked up because D4 REFUSES a non-active canon row, and a guard
++        whose evidence is optional is a guard that silently passes."""
+         return (
+             self._client.table("tracks")
+             .select(
+                 "id, artist, artist_id, title, album, isrc, "
+-                "start_sec, end_sec, match_windows"
++                "start_sec, end_sec, match_windows, artists(status)"
+             )
+             .eq("recording_id", recording_id)
+             .execute()

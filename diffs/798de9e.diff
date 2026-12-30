@@ -1,0 +1,93 @@
+--- old/tooling/verify_namefix_unit.py
++++ fix/tooling/verify_namefix_unit.py
+@@ -286,6 +286,24 @@
+ ok(got_cr and "Cheikha Rimitti" in got_cr[0].text,
+    f"A2: a 2-to-2 match at 0.80 is still recovered — {got_cr}")
+ 
++# 2i-2j. From the second --write run: one block named the artist AND the man he imitates.
++EVZ = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "El Vez",
++        "title": "Never Been to Spain", "album": "Graciasland"}]
++got_evz = propose_name_fixes(
++    HOST("о мексиканском артисте, который изображает Элвиса, а зовут его Эльвез"), EVZ)
++ok(got_evz and "Эльвез" not in got_evz[0].text and "Элвиса" in got_evz[0].text,
++   f"A2: the imitated man keeps his name; only the ARTIST is corrected — {got_evz}")
++
++# ...but the SAME name said twice in one block is corrected both times: «Пьер Бастиен» and
++# «Пьера Бастиена» differ by 0.005, which is noise, so score alone would have dropped one and
++# left the block half-corrected.
++PB2 = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Pierre Bastien",
++        "title": "Eloj Du Piqueupe", "album": "Musiques Paralloidres"}]
++got_pb2 = propose_name_fixes(
++    HOST("Играл Пьер Бастиен, запись Пьера Бастиена прекрасна"), PB2)
++ok(got_pb2 and got_pb2[0].text.count("Pierre Bastien") == 2,
++   f"A2: one name said twice is corrected twice — {got_pb2}")
++
+ # 3. and the wins must survive both gates — a foreign act, everything Latin.
+ win = [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
+         "text": "Играл Пьер Бастиен, прекрасная запись"}]
+--- old/worker/app/pipeline/namefix.py
++++ fix/worker/app/pipeline/namefix.py
+@@ -146,6 +146,22 @@
+ def _adjectival(phrase: str) -> bool:
+     w = (phrase or "").strip().casefold()
+     return " " not in w and any(w.endswith(t) for t in _ADJ_TAILS)
++
++
++def _same_name(a: str, b: str) -> bool:
++    """Are these two surfaces the SAME name said twice, in different cases?
++
++    «Пьер Бастиен» / «Пьера Бастиена» is one man mentioned twice and both mentions must be
++    corrected. «Элвиса» / «Эльвез» is the artist AND the man he imitates, and only one of them
++    is the artist. Score cannot tell them apart — the first pair differs by 0.005, which is
++    noise, while the second differs by 0.09, which is not a threshold anyone should have to
++    pick. Word shape can.
++    """
++    aw, bw = (a or "").split(), (b or "").split()
++    if not aw or len(aw) != len(bw):
++        return False
++    return all(x.casefold() == y.casefold() or _inflection_only(x, y)
++               for x, y in zip(aw, bw))
+ 
+ 
+ def _inflection_match(phrase: str, canonical: str) -> bool:
+@@ -289,9 +305,12 @@
+             near += [(t.get(k) or "", "track") for k in keys]
+         near = _skel_pool([(v, kind) for v, kind in near if v])
+ 
+-        new_text, fixes = text, []
++        # Pass 1 DECIDES, pass 2 writes — because a later decision can invalidate an earlier
++        # one, and the text must not already carry it.
++        seen = text
++        hits: list[tuple[str, str, float, str]] = []
+         for phrase in _candidates(text):
+-            if phrase not in new_text:  # already replaced as part of a longer span
++            if phrase not in seen:  # already consumed as part of a longer span
+                 continue
+             phrase_sk = skeleton(phrase)
+             hit = _best(phrase, near, min_score, phrase_sk)
+@@ -316,6 +335,25 @@
+             if (len(phrase.split()) != len(canonical.split())
+                     and score < CROSS_WIDTH_MIN_SCORE and source == "track"):
+                 continue
++            seen = seen.replace(phrase, " ")
++            hits.append((phrase, canonical, score, source))
++
++        # Two DIFFERENT surfaces in one block resolving to the SAME canonical is the shape of
++        # «который изображает Элвиса» + «которого зовут Эльвез» -> "…изображает El Vez… зовут
++        # El Vez El Vez": the host named the artist AND the man he imitates, and only the
++        # better match is the artist. Keep the maximum-scoring surfaces; an equal-scoring pair
++        # («Пьер Бастиен» / «Пьера Бастиена», both 0.95) is a real repetition and both stay.
++        best: dict[str, float] = {}
++        for _p, canon, sc, _s in hits:
++            best[canon] = max(best.get(canon, 0.0), sc)
++        top = {c: [p for p, cc, sc, _s in hits if cc == c and sc >= best[c] - 1e-9]
++               for c in best}
++
++        new_text, fixes = text, []
++        for phrase, canonical, score, source in hits:
++            if (score < best[canonical] - 1e-9
++                    and not any(_same_name(phrase, w) for w in top[canonical])):
++                continue
+             # Word-bounded: a bare `str.replace` also rewrote the name INSIDE a longer word
+             # ("Пичесленд" -> "Peachesленд").
+             new_text = re.sub(rf"(?<!\w){re.escape(phrase)}(?!\w)",

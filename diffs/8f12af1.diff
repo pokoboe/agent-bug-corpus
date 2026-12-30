@@ -1,0 +1,379 @@
+--- old/tooling/verify_finalize_unit.py
++++ fix/tooling/verify_finalize_unit.py
+@@ -267,6 +267,16 @@
+    "the singing cluster earns no speaker row once it holds none of the host's words")
+ ok(_words(rows) == _words(_strand_rows(), "text"),
+    "the recording's word count is invariant — this rule may only re-anchor")
++
++# A head joined to a successor that opens with an attaching character is ONE word, not two.
++# «Секс» + «-шоу в дневное время» is «Секс-шоу…» on the real N176, and the space version
++# published a typo. Found by replaying the rule over that show's stored rows, not by a fixture.
++hyphen = _strand_rows()
++hyphen[2] = {**hyphen[2], "text": "Секс"}
++hyphen[3] = {**hyphen[3], "text": "-шоу в дневное время"}
++rows_h, _c, _s = _run_finalize(hyphen)
++ok(any(r["content"].startswith("Секс-шоу") for r in rows_h),
++   "a successor opening with a hyphen is joined without a space")
+ ok(counts.get("n_restranded") == 1 and counts.get("restranded_words") == 1,
+    "the finalizer counts what it moved (1 row, 1 word)")
+ 
+@@ -310,19 +320,29 @@
+ ok(counts_in.get("n_restranded") == 0,
+    "a successor that is ALSO inside the song is not a sentence to be rejoined")
+ 
+-# The two halves of that refusal, pinned separately — mutation testing showed each was covering
+-# for the other, so either could have been deleted with every check still green.
+-starts_in = _strand_rows()                      # begins 1 s before the song ends, runs past it
+-starts_in[3] = {**starts_in[3], "start": 33.00, "end": 40.00}
+-_r, counts_si, _s = _run_finalize(starts_in)
+-ok(counts_si.get("n_restranded") == 0,
+-   "a successor that BEGINS inside the song is not rejoined, however little of it is music")
++# THE CASE THE OWNER REPORTED ON 2026-09-20, and the one this check used to get backwards.
++# It asserted that a successor BEGINNING inside the song must never be rejoined. That is false
++# and it cost a real repair: the region's end is the segmenter's estimate of where the song
++# stops, and it overshoots. On the re-processed N175 the title «Just You and Me Dancing» was
++# torn in half by the song it names — «Just» stranded at 1110.77 (region 1111.05-1182.74) and
++# «You and Me Dancing…» resuming at 1182.63, i.e. 0.11 s BEFORE the region closes. Four of the
++# five real successors on that show have this shape. What matters is how much of the successor
++# is music (0.011 here), not which side of an estimated edge its first instant falls on.
++tail_clip = _strand_rows()                      # resumes 1 s before the song's region closes
++tail_clip[3] = {**tail_clip[3], "start": 33.00, "end": 40.00}
++rows_tc, counts_tc, _s = _run_finalize(tail_clip)
++ok(counts_tc.get("n_restranded") == 1,
++   "a successor that merely clips the song's tail IS the sentence resuming, and is rejoined")
++ok(any(r["content"].startswith("Еще раз") for r in rows_tc),
++   "...and it is the whole sentence that gets published")
+ 
+ mostly_in = _strand_rows()                      # begins in the gap, then spends itself in the
+ mostly_in[3] = {**mostly_in[3], "start": 39.50, "end": 55.00}   # NEXT song: a lyric, not a head
+ _r, counts_mi, _s = _run_finalize(mostly_in, extra_regions=((40.0, 60.0),))
+ ok(counts_mi.get("n_restranded") == 0,
+    "a successor that spends itself inside the next song is a lyric, not a decapitated sentence")
++# Measured on the real show: the successors of genuine strandings lie 0.000-0.137 inside music,
++# a row that IS the song lies 1.000 inside. This is the quantity the rule turns on.
+ 
+ # Counter-example 4: the pieces must be adjacent within their segment. A gap in `utt_part`
+ # means something between them was dropped (the hallucination filter runs first), and rejoining
+@@ -365,35 +385,39 @@
+ _r, counts_sw, _s = _run_finalize(swapped)
+ ok(counts_sw.get("n_restranded") == 0, "a pair that is not in time order is never merged")
+ 
+-# Counter-example 8 — THE ONE /code-review FOUND (2026-09-18, HIGH). "Inside a music region" is
+-# satisfied by real speech and by real singing, because the regions are the COMPLEMENT of the
+-# talk runs over `segmentation_min_talk_s = 12.0`. A back-announce the segmenter swallowed sits
+-# inside a region exactly like a stranded head does — and this rule REMOVES the row, so getting
+-# it wrong deletes real speech from where it was spoken and republishes it seconds late, glued
+-# onto another sentence. Measured over every candidate row in the archive, the two populations
+-# are separated by where the head sits relative to the region's LEADING edge: the five real
+-# strandings begin 0.15-0.36 s BEFORE their region, the three real lyric rows 7.6, 83.8 and
+-# 138.7 s after it. The rule now requires the head to straddle that edge.
+-backannounce = _strand_rows()
+-backannounce[2] = {**backannounce[2], "start": 20.00, "end": 20.90, "text": "Спасибо"}
+-_r, counts_ba, _s = _run_finalize(backannounce)
+-ok(counts_ba.get("n_restranded") == 0,
+-   "a short back-announce the segmenter swallowed is NOT moved off the moment it was spoken")
+-
+-# The same refusal on a REAL row: «Афро» on N176 sits 138.7 s inside its song and is the song.
+-afro = _strand_rows()
+-afro[2] = {**afro[2], "start": 25.00, "end": 25.82, "text": "Афро"}
+-_r, counts_af, _s = _run_finalize(afro)
+-ok(counts_af.get("n_restranded") == 0,
+-   "a lyric deep inside the song is the song, however short and however cut")
+-
+-# And the mirror of it: a head that straddles the edge but lies mostly BEFORE the music is the
+-# host's last words, correctly placed. `inside_frac` is what keeps those.
+-before_edge = _strand_rows()
+-before_edge[2] = {**before_edge[2], "start": 14.00, "end": 16.20, "text": "Слушаем"}
+-_r, counts_be, _s = _run_finalize(before_edge)
+-ok(counts_be.get("n_restranded") == 0,
+-   "a head mostly BEFORE the music is the host's last words, not a stranded first one")
++# Counter-example 8 — WHAT SEPARATES A STRANDED HEAD FROM A LYRIC, and the two answers this
++# repository tried before the right one. /code-review was right that "the head is inside a music
++# region" admits more than strandings: the regions are the COMPLEMENT of the talk runs over
++# `segmentation_min_talk_s = 12.0`, and this rule REMOVES a row, so being wrong deletes real
++# speech from where it was spoken. The first remedy — the head must straddle the region's leading
++# edge — fitted five samples and then refused four real repairs on the very next show, because a
++# stranded head can land 138 s inside a song. The rows that looked like lyrics were tagged
++# `sung_lyrics` BECAUSE they were mis-placed: «Афро» + «-кубинская группа…» is the host.
++#
++# What actually separates them was measured, not reasoned: a stranded head is ALONE in its song
++# (all fourteen of them, across both hand-split shows), while a genuinely transcribed song is a
++# crowd (seventeen rows in Zoopark on N176). Nothing lies between one and seventeen.
++deep = _strand_rows()                           # «Афро»: 9 s into the song, and still the host
++deep[2] = {**deep[2], "start": 25.00, "end": 25.82, "text": "Афро"}
++_r, counts_deep, _s = _run_finalize(deep)
++ok(counts_deep.get("n_restranded") == 1,
++   "a head deep inside a song it is ALONE in is a stranding, not a lyric")
++
++# ...and the crowd. A song whose lyrics Whisper transcribed holds many rows; a head among them
++# is one of them. This is the case the rule must refuse, and the only one the archive shows.
++crowd = _strand_rows()
++crowd[2] = {**crowd[2], "start": 25.00, "end": 25.82, "text": "Всегда"}
++# The rest of the sung lines, EARLIER in the same song — the list stays in time order and the
++# head keeps its successor next to it, so this fixture tests the crowd and nothing else.
++crowd[2:2] = [{"start": 17.00, "end": 20.00, "text": "Тут слова, тут придуманные слова",
++               "confidence": 0.9, "no_speech_prob": 0.077},
++              {"start": 21.00, "end": 24.00, "text": "тут или не тут",
++               "confidence": 0.9, "no_speech_prob": 0.077}]
++_r, counts_crowd, _s = _run_finalize(crowd)
++ok(counts_crowd.get("n_restranded") == 0,
++   "a head in a song that is being SUNG through is a lyric, and stays in the song")
++ok(counts_crowd.get("restrand_near_miss") == 1,
++   "...and that refusal is counted, so 'nothing to repair' and 'this show sings' differ")
+ 
+ # A malformed pairing must REFUSE, not raise. `utt_part` arrives through JSON from a stage row a
+ # retro tool may also have written, and an exception here lands after `clear_results` has already
+@@ -416,18 +440,10 @@
+ _r, counts_bool, _s = _run_finalize(boolish)
+ ok(counts_bool.get("n_restranded") == 0, "a boolean `utt_part` is not an ordinal")
+ 
+-# A near-miss must be VISIBLE. The head's time comes from faster-whisper's VAD and the region's
+-# from the segmenter's own Silero pass; nothing forces the sign of their disagreement, and on a
+-# show where they differ by a tenth of a second every repair would be dropped while the counters
+-# read exactly what a show with nothing to repair reads. That is defect G4's shape, and this is
+-# the check that keeps the two apart. (/code-review round 2, 2026-09-18.)
+-near = _strand_rows()
+-near[2] = {**near[2], "start": 16.10, "end": 16.94}       # 0.12 s PAST the region's 15.98 edge
+-_r, counts_near, _s = _run_finalize(near)
+-ok(counts_near.get("n_restranded") == 0 and counts_near.get("restrand_near_miss") == 1,
+-   "a head that misses the region edge is refused AND counted, not silently dropped")
++# A run that repaired its one stranding and met no crowded song reports no near-miss at all —
++# the counter has to be able to read zero as well as one.
+ ok(counts.get("restrand_near_miss") == 0,
+-   "...and a run that repaired its one stranding reports no near-miss")
++   "a run with nothing ambiguous in it reports no near-miss")
+ 
+ # Every reason for standing down is its own string, INCLUDING the two settings that switch the
+ # rule off — collapsing those onto one word is the ambiguity the 2026-09-16 review removed from
+@@ -439,16 +455,20 @@
+ 
+ _MUSIC = {"segmentation": {"engine": "vad", "blocks": [], "islands": [],
+                            "regions": [{"start": 15.98, "end": 34.33, "kind": "music"}]}}
+-_off_frac = restrand_gap_splits(
+-    _strand_rows(), _MUSIC, SimpleNamespace(asr_strand_min_inside_frac=0.0,
+-                                            asr_strand_max_words=3))[1]
+-_off_words = restrand_gap_splits(
+-    _strand_rows(), _MUSIC, SimpleNamespace(asr_strand_min_inside_frac=0.5,
+-                                            asr_strand_max_words=0))[1]
+-ok(_off_frac["skipped"] == "inside-frac-disabled"
++_S = dict(asr_strand_in_music_frac=0.25, asr_strand_max_words=3)
++_off_frac = restrand_gap_splits(_strand_rows(), _MUSIC,
++                                SimpleNamespace(**{**_S, "asr_strand_in_music_frac": 0.0}))[1]
++_off_over = restrand_gap_splits(_strand_rows(), _MUSIC,
++                                SimpleNamespace(**{**_S, "asr_strand_in_music_frac": 1.4}))[1]
++_off_words = restrand_gap_splits(_strand_rows(), _MUSIC,
++                                 SimpleNamespace(**{**_S, "asr_strand_max_words": 0}))[1]
++ok(_off_frac["skipped"] == "in-music-frac-disabled"
+    and _off_words["skipped"] == "max-words-disabled",
+-   "...and the two settings that disable the rule name themselves apart")
+-ok(_off_frac["n_restranded"] == 0 and _off_words["n_restranded"] == 0,
++   "...and every setting that disables the rule names itself apart")
++ok(_off_over["skipped"] == "in-music-frac-disabled",
++   "...a fraction outside (0, 1] REFUSES instead of quietly meaning something")
++ok(_off_frac["n_restranded"] == 0 and _off_over["n_restranded"] == 0
++   and _off_words["n_restranded"] == 0,
+    "...a threshold meaning 'do not look' never means 'move everything'")
+ 
+ # A malformed segmentation payload REPORTS rather than raises. The rule made this the first
+--- old/worker/app/pipeline/finalize.py
++++ fix/worker/app/pipeline/finalize.py
+@@ -21,8 +21,6 @@
+ from app.pipeline.tracks import dedup_tracks
+ from app.pipeline.types import (
+     WindowMatch,
+-    covers_region_start,
+-    in_any_region,
+     inside_frac,
+     music_regions,
+     music_turn_stats,
+@@ -192,6 +190,12 @@
+     return out, info
+ 
+ 
++# Characters that never take a space before them, so a stranded head joined to a successor
++# opening with one is a single word Whisper split, not two words. Deliberately short: a dash
++# («—») DOES take a space in Russian and is not here.
++_ATTACHING = frozenset("-‑,.;:!?)»")
++
++
+ def _is_part(v) -> bool:
+     """A usable `utt_part`: a real integer. `bool` is an `int` in Python and must not pass —
+     `utt_part: true` in a hand-written stage row would make `False + 1 == True` look adjacent."""
+@@ -229,16 +233,14 @@
+         adjacent in the list — a hallucination dropped between them breaks both, and rejoining
+         across a deletion would glue text that was never adjacent;
+       * they are in time order, and the earlier row is at most `asr_strand_max_words` words;
+-      * the earlier row STRADDLES the instant its music region begins. This is the condition
+-        /code-review added in 2026-09-18 and it is what separates a stranded head from a row
+-        that is genuinely singing — "inside a music region" does not mean "inside a song",
+-        because the regions are the COMPLEMENT of the talk runs over `segmentation_min_talk_s`;
+-      * and lies at least `asr_strand_min_inside_frac` inside it — the straddle alone would
+-        also admit a head mostly BEFORE the music, which is the host's last words, correctly
+-        placed;
+-      * the successor starts OUTSIDE every music region and is itself less than
+-        `asr_strand_min_inside_frac` inside one — two fragments inside the same song are a
+-        lyric being transcribed, not a sentence that lost its head.
++      * the earlier row sits in a music region and is the ONLY row that lives in it. That
++        isolation is what separates a mis-mapped word from a lyric, and it is measured, not
++        reasoned: across the two hand-split shows every one of the fourteen stranded heads is
++        alone in its song, while the one genuinely transcribed song holds seventeen rows;
++      * the successor lies less than `asr_strand_in_music_frac` inside music. NOT "starts
++        outside every region": the region's end is the segmenter's estimate of where the song
++        stops and it overshoots, so four of the five real successors on one show begin a tenth
++        of a second before their region closes.
+ 
+     The text is prepended to the successor, which keeps its own start; the stranded row is
+     dropped. **Words are only re-anchored, never invented or deleted** — the recording's word
+@@ -256,9 +258,9 @@
+         rule does not run, and `info["skipped"]` says which.
+ 
+     Returns `(rows, info)` with `info = {n_restranded, restranded_words, near_miss, skipped}`.
+-    `near_miss` counts pairs that satisfied everything EXCEPT the straddle, so a show where the
+-    two VAD passes disagree about the boundary is distinguishable from a show with nothing to
+-    repair — both otherwise report zero, which is defect G4's shape. The input
++    `near_miss` counts pairs that satisfied everything EXCEPT the isolation test, so a show that
++    transcribes its songs is distinguishable from a show with nothing to repair — both otherwise
++    report zero, which is defect G4's shape. The input
+     dicts are never mutated: the merged row is a copy, so the stage payload this reads stays
+     exactly what the ASR stage produced and a second finalize of the same job is identical.
+     """
+@@ -267,16 +269,26 @@
+     if why:
+         info["skipped"] = why
+         return list(segments), info
+-    frac = float(settings.asr_strand_min_inside_frac)
++    frac = float(settings.asr_strand_in_music_frac)
+     max_words = int(settings.asr_strand_max_words)
+-    if frac <= 0 or max_words <= 0:
+-        # A threshold that means "do not look" must not act on everything. `music_turn_stats`
+-        # grew the same refusal after review found a 0 threshold reporting a whole show as
+-        # singing; here a frac of 0 would make EVERY row "inside music". The two settings are
+-        # named APART: collapsing them onto one string is the ambiguity the 2026-09-16 review
+-        # removed from `not_measured`, and an operator has to know which knob switched this off.
+-        info["skipped"] = "inside-frac-disabled" if frac <= 0 else "max-words-disabled"
++    if not 0.0 < frac <= 1.0 or max_words <= 0:
++        # A threshold meaning "do not look" must not act on everything. `music_turn_stats` grew
++        # the same refusal after review found a 0 threshold reporting a whole show as singing.
++        # The two settings name themselves apart: an operator has to know which knob is at zero.
++        info["skipped"] = ("in-music-frac-disabled" if not 0.0 < frac <= 1.0
++                           else "max-words-disabled")
+         return list(segments), info
++
++    # Which rows LIVE in each song, computed once. A row belongs to a region when at least
++    # `frac` of it is inside — the same notion used for the successor below, one threshold with
++    # one meaning. This is the measurement the whole rule turns on (see the docstring): a
++    # stranded head is ALONE in its song, transcribed singing arrives as a crowd.
++    residents: list[int] = [0] * len(regions)
++    for seg in segments:
++        s0, s1 = float(seg.get("start") or 0.0), float(seg.get("end") or 0.0)
++        for k, reg in enumerate(regions):
++            if inside_frac(s0, s1, [reg]) >= frac:
++                residents[k] += 1
+ 
+     out: list[dict] = []
+     i = 0
+@@ -300,42 +312,48 @@
+             and 0 < len(text.split()) <= max_words
+             and a1 <= float(b.get("start") or 0.0)
+         )
+-        # (2) Is the head sitting in a song while its own sentence resumes in the open?
+-        #     The successor must be where the host actually is: it must START outside every
+-        #     region, and the second clause only ever refuses more — a row beginning a hair
+-        #     before a region and then running ten seconds into it is a lyric, not a sentence
+-        #     missing its head, and prepending to that publishes the host's word as a song's.
++        # (2) Does the head sit in a song, while its own sentence resumes in the OPEN?
++        #     The successor is judged by how much of it is music and NOT by whether it starts
++        #     outside every region: the region's end is the segmenter's estimate of where the
++        #     song stops and it overshoots, so four of the five real successors on N175 begin a
++        #     tenth of a second before their region closes. An earlier point-test refused every
++        #     one of them, «Just You and Me Dancing» included.
+         b0 = float((b or {}).get("start") or 0.0)
+         b1 = float((b or {}).get("end") or 0.0)
+-        placed = paired and (
+-            inside_frac(a0, a1, regions) >= frac
+-            and not in_any_region(b0, regions)
+-            and inside_frac(b0, b1, regions) < frac
+-        )
+-        # (3) Does the head STRADDLE the moment the music starts? That is the mis-mapping's
+-        #     own signature and the one thing that separates this from a row that is genuinely
+-        #     singing. /code-review 2026-09-18: "inside a music region" alone is satisfied by
+-        #     real sung lyrics, because the regions are the COMPLEMENT of the talk runs over
+-        #     `segmentation_min_talk_s = 12.0`. Measured over every candidate row in the
+-        #     archive, the five real strandings begin 0.15-0.36 s BEFORE their region and the
+-        #     three real lyric rows 7.6, 83.8 and 138.7 s after it.
++        touched = [k for k, reg in enumerate(regions) if inside_frac(a0, a1, [reg]) > 0.0]
++        placed = paired and touched and inside_frac(b0, b1, regions) < frac
++        # (3) Is the head ALONE in that song? This is what separates a mis-mapped word from a
++        #     lyric, and it was measured rather than reasoned: across the two hand-split shows,
++        #     all fourteen stranded heads are the ONLY row that lives in their region, while the
++        #     one genuinely transcribed song (Zoopark on N176) holds seventeen. Nothing lies
++        #     between one and seventeen.
+         #
+-        #     A head landing just AFTER the edge is refused rather than repaired — for a rule
+-        #     that rewrites the published archive a missed repair is the cheap error — but it
+-        #     is COUNTED, because the two VAD passes either side of this comparison are
+-        #     independent (`region.start` from the segmenter's Silero pass, `head.start` from
+-        #     faster-whisper's own) and nothing forces the sign of their disagreement. Without
+-        #     `near_miss`, a show where they disagree by +0.1 s would report exactly what a
+-        #     show with nothing to repair reports: zero. That is defect G4's shape.
+-        if placed and covers_region_start(a0, a1, regions):
++        #     It replaced a geometric test — that the head must straddle the region's leading
++        #     edge — which looked right on five samples and refused four real repairs on the
++        #     very next show: «Афро» sits 138 s inside its region and is still the host saying
++        #     «Афро-кубинская группа». The lesson is in the spec; the short version is that the
++        #     rows tagged `sung_lyrics` were tagged that way BECAUSE they were mis-placed, so
++        #     using that tag as evidence of singing argued in a circle.
++        alone = placed and all(residents[k] - (1 if inside_frac(a0, a1, [regions[k]]) >= frac
++                                               else 0) == 0 for k in touched)
++        if alone:
+             merged = dict(b)
+-            merged["text"] = f"{text} {(b.get('text') or '').strip()}".strip()
++            tail = (b.get("text") or "").strip()
++            # A space, EXCEPT where the successor opens with a character that attaches to the
++            # word before it. Found on the real N176: «Секс» + «-шоу в дневное время» is the
++            # one word «Секс-шоу», and joining it with a space published a typo into the
++            # archive. This rule may re-anchor text; it may not damage it on the way.
++            sep = "" if tail[:1] in _ATTACHING else " "
++            merged["text"] = f"{text}{sep}{tail}".strip()
+             info["n_restranded"] += 1
+             info["restranded_words"] += len(text.split())
+             out.append(merged)
+-            i += 2            # `a` is consumed INTO `b`; `b` starts outside the music, so it
+-            continue          # can never itself be a stranded head and needs no second look
++            i += 2            # `a` is consumed INTO `b`; `b` is not in the music, so it can
++            continue          # never itself be a stranded head and needs no second look
+         if placed:
++            # Everything matched except the isolation test: the head sits in a song that also
++            # holds other rows. Counted, because "nothing to repair" and "this show transcribes
++            # its songs" must not report the same zero — that is defect G4's shape.
+             info["near_miss"] += 1
+         out.append(a)
+         i += 1
+--- old/worker/app/pipeline/types.py
++++ fix/worker/app/pipeline/types.py
+@@ -252,8 +252,8 @@
+     return regions, ""
+ 
+ 
+-def covers_region_start(start: float, end: float, regions) -> bool:
+-    """Does `[start, end)` STRADDLE the moment a music region begins? Pure.
++def straddled_region_start(start: float, end: float, regions):
++    """The start of the music region that `[start, end)` STRADDLES, or None. Pure.
+ 
+     This is the signature of the `vad_filter` mis-mapping (SPEC-0011). A word decoded after a
+     removed silence is mapped back onto the END of the previous speech region — and a music
+@@ -261,8 +261,12 @@
+     Measured on every instance the archive holds, the head begins **0.15-0.36 s BEFORE** its
+     region; rows that are genuinely inside a song sit 7.6, 83.8 and 138.7 s past that edge.
+     Two populations, no overlap, and no threshold in between to tune.
+-    """
+-    return any(float(start) <= float(a) < float(end) for a, _b in regions)
++
++    Returns the EDGE rather than a yes/no so the caller can also bound how far before it the
++    head begins — the same quantity, and the one that turned out to matter (SPEC-0011, the
++    owner's «Just You and Me Dancing» on 2026-09-20).
++    """
++    return next((float(a) for a, _b in regions if float(start) <= float(a) < float(end)), None)
+ 
+ 
+ def in_any_region(t: float, regions) -> bool:

@@ -1,0 +1,205 @@
+--- old/tooling/verify_reading_unit.py
++++ fix/tooling/verify_reading_unit.py
+@@ -463,6 +463,21 @@
+     b = [sp(0, 10, "here is the"), sp(11, 20, "band")]
+     _fold_dangling_articles(b)
+     assert b[0]["text"] == "here is the", b
++    # a SENTENCE-FINAL article-lookalike is a finished sentence, not a dangling name-start:
++    # "die"/"la" are in the closed set, but a trailing "." says the DJ was not cut off (folding
++    # would also have eaten the block's own full stop)
++    b = [sp(0, 10, "мы слушали Die."), mu(11, 20), sp(21, 30, "Дальше")]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "мы слушали Die." and b[2]["text"] == "Дальше", b
++    # reach is bounded: the resumed name must be the FIRST speech after the track run, and within
++    # the gap cap — a show-closing "...the" must not land in a sign-off three tracks later
++    b = [sp(0, 10, "and now the", 1), mu(11, 400), mu(401, 900), sp(1200, 1260, "спасибо", 1)]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "and now the" and b[3]["text"] == "спасибо", b
++    # ...but a normal single track in between still folds (same speaker, within the cap)
++    b = [sp(0, 10, "and now the", 1), mu(11, 200), sp(201, 260, "Good Life", 1)]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "and now" and b[2]["text"] == "the Good Life", b
+     # a lone-article block is never emptied to nothing
+     b = [sp(0, 10, "The"), mu(11, 20), sp(21, 30, "Band")]
+     _fold_dangling_articles(b)
+--- old/tooling/verify_romanize_unit.py
++++ fix/tooling/verify_romanize_unit.py
+@@ -71,12 +71,27 @@
+     s = SimpleNamespace(synth_chunk_words=1800)
+     llm = _FakeLLM([{"cyrillic": "Мэллоу", "latin": "Mellow"},
+                     {"cyrillic": "Дрэгонфлай", "latin": "Dragonfly"}])
++    before = [b["text"] for b in blocks if b.get("kind") == "speech"]
+     out, n = await romanize_blocks(blocks, s, "ru", llm=llm)
+-    ok(n == 2, "e2e: two names mapped")
++    # the count is SUBSTITUTIONS applied, not names proposed: «Мэллоу» twice + «Дрэгонфлай» once
++    ok(n == 3, "e2e: three substitutions applied (not two names mapped)")
+     ok(out[0]["text"] == "группы «Mellow» с «Dragonfly»", "e2e: block 1 romanized")
+     # same name in a later block is romanized consistently; Russian «ФМ Достоевский» untouched
+     ok(out[2]["text"] == "«ФМ Достоевский» ставит «Mellow»",
+        "e2e: consistent across blocks, Russian name left alone")
++    # COPY-ON-WRITE: the caller's blocks must be untouched, or the announcement recognizer's
++    # Phase-C grounding (which runs on this same list) would validate LLM-authored text.
++    ok([b["text"] for b in blocks if b.get("kind") == "speech"] == before,
++       "e2e: input blocks NOT mutated (announce grounding still sees the DJ's real words)")
++    ok(out is not blocks and out[0] is not blocks[0], "e2e: returns a new list + new dicts")
++    ok(out[1] is blocks[1], "e2e: unchanged blocks are shared, not copied")
++
++    # language gate: the prompt is Russian-specific, so another Cyrillic language is skipped
++    uk = [sp("гурт «Мэллоу»")]
++    out_uk, n_uk = await romanize_blocks(uk, s, "uk", llm=llm)
++    ok(n_uk == 0 and out_uk[0]["text"] == "гурт «Мэллоу»", "language gate: non-ru left untouched")
++    out_none, n_none = await romanize_blocks(uk, s, None, llm=llm)
++    ok(n_none == 0, "language gate: unknown language is skipped, not assumed Russian")
+ 
+ 
+ asyncio.run(_e2e())
+--- old/worker/app/pipeline/reading.py
++++ fix/worker/app/pipeline/reading.py
+@@ -308,6 +308,9 @@
+ _DANGLING_ARTICLES = {
+     "the", "le", "la", "les", "el", "los", "las", "der", "die", "das", "il", "lo", "gli",
+ }
++# The article must be the last thing the DJ got out before the track cut in, so the resumed name
++# has to be the FIRST speech after that track — not any speech block later in the show.
++_FOLD_MAX_GAP_S = 600.0
+ 
+ 
+ def _fold_dangling_articles(blocks: list[dict]) -> list[dict]:
+@@ -327,12 +330,26 @@
+         toks = (b.get("text") or "").split()
+         if len(toks) < 2:  # never empty a block down to nothing
+             continue
+-        bare = toks[-1].strip("«»\"'.,!?…").lower()
++        raw = toks[-1]
++        if raw.rstrip("«»\"'").endswith((".", "!", "?", "…")):
++            continue  # the justification is "an article is an unnatural way to END a sentence" —
++            # a sentence-final "…Die." / "…La." is a finished sentence, not a dangling name-start
++        bare = raw.strip("«»\"'.,!?…").lower()
+         if not bare.isascii() or bare not in _DANGLING_ARTICLES:
+             continue
+-        j = next((k for k in range(i + 1, len(blocks)) if blocks[k].get("kind") == "speech"), None)
+-        if j is None or blocks[j].get("speaker") != b.get("speaker"):
++        # Bound the reach: only across an uninterrupted MUSIC run, and only if the DJ resumes
++        # within the gap cap. Unbounded, a show-closing "...the" was folded into the sign-off
++        # fifteen minutes and three tracks later.
++        j = i + 1
++        while j < len(blocks) and blocks[j].get("kind") == "music":
++            j += 1
++        if j >= len(blocks) or blocks[j].get("kind") != "speech":
++            continue
++        if blocks[j].get("speaker") != b.get("speaker"):
+             continue  # same DJ bracketing the track — never attribute the article to a guest
++        gap = float(blocks[j].get("t") or 0) - float(b.get("end") or b.get("t") or 0)
++        if gap > _FOLD_MAX_GAP_S:
++            continue
+         article = toks[-1].strip(".,!?…")  # keep casing / opening quote; drop trailing punctuation
+         b["text"] = " ".join(toks[:-1]).rstrip()
+         blocks[j]["text"] = f"{article} {blocks[j]['text']}".strip()
+--- old/worker/app/pipeline/romanize.py
++++ fix/worker/app/pipeline/romanize.py
+@@ -19,6 +19,7 @@
+ 
+ from app.core.config import get_settings
+ from app.llm import get_llm
++from app.pipeline.reading import chunk_speech_texts
+ 
+ _SYS = "You romanize foreign proper nouns in a Russian radio transcript."
+ _PROMPT = (
+@@ -48,7 +49,18 @@
+         except Exception:  # noqa: BLE001
+             return []
+     if isinstance(data, dict):
+-        data = data.get("names", data.get("tracks", [data]))
++        # {"names": [...]} / {"tracks": [...]}, else the first list-valued key (the fallback
++        # announce.parse_tracks already uses), else a plain {cyrillic: latin} map.
++        if isinstance(data.get("names"), list):
++            data = data["names"]
++        elif isinstance(data.get("tracks"), list):
++            data = data["tracks"]
++        elif any(isinstance(v, list) for v in data.values()):
++            data = next(v for v in data.values() if isinstance(v, list))
++        elif data and all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
++            return [(k.strip(), v.strip()) for k, v in data.items()]
++        else:
++            data = [data]
+     out: list[tuple[str, str]] = []
+     for d in data if isinstance(data, list) else []:
+         if isinstance(d, dict):
+@@ -69,23 +81,45 @@
+     return out
+ 
+ 
++def apply_map_n(text: str, mapping: dict[str, str]) -> tuple[str, int]:
++    """Pure: as `apply_map`, but also returns how many substitutions were ACTUALLY made. The map
++    is built once per show, so a name mapped from one chunk may not occur in a given block —
++    `len(mapping)` counts names PROPOSED, not text CHANGED, and must not be reported as work."""
++    total = 0
++    for cyr in sorted(mapping, key=len, reverse=True):
++        text, n = re.subn(rf"(?<!\w){re.escape(cyr)}(?!\w)", lambda _m, v=mapping[cyr]: v, text)
++        total += n
++    return text, total
++
++
+ def apply_map(text: str, mapping: dict[str, str]) -> str:
+     """Pure: substitute each Cyrillic surface with its Latin form, longest-first (so a multi-word
+     name wins over its parts), word-bounded (never inside a longer word). The replacement is passed
+-    as a function so a `\\`/`\\g` in the Latin form is never interpreted as an re backreference."""
+-    for cyr in sorted(mapping, key=len, reverse=True):
+-        text = re.sub(rf"(?<!\w){re.escape(cyr)}(?!\w)", lambda _m, v=mapping[cyr]: v, text)
+-    return text
++    as a function, so a backslash or group reference in the Latin form is never read as an
++    re backreference."""
++    return apply_map_n(text, mapping)[0]
+ 
+ 
+ async def romanize_blocks(blocks: list[dict], settings=None, language: str | None = None,
+                           *, llm=None) -> tuple[list[dict], int]:
+-    """Rewrite foreign proper nouns in every speech block to their Latin spelling (in place).
++    """Rewrite foreign proper nouns in every speech block to their Latin spelling.
++
+     Builds one global map over the host-speech chunks, then applies it to all speech blocks so the
+-    same name reads consistently everywhere. Best-effort; returns (blocks, names_applied)."""
+-    from app.pipeline.reading import chunk_speech_texts  # local: avoid a reading<->romanize cycle
++    same name reads consistently everywhere. Returns (blocks, substitutions_applied).
+ 
++    COPY-ON-WRITE, never in place: `runner._synthesize` hands the SAME block list to the
++    announcement recognizer's Phase-C grounding, whose whole job is to check that a proposal is
++    something the DJ REALLY said. Mutating these dicts would make that check validate LLM-authored
++    text against itself — a romanize slip could then ground, resolve in MusicBrainz and land in
++    `track_overrides` as a confident identity. Only the RETURNED list carries the rewrites.
++
++    Russian only: the prompt asserts the text is a Russian transcript and its sole exclusion is
++    "no Russian names", so on another Cyrillic-script language (uk/bg/sr/mk) that language's OWN
++    proper nouns would read as foreign and be romanized away.
++    """
+     settings = settings or get_settings()
++    if not (language or "").lower().startswith("ru"):
++        return blocks, 0  # the prompt is Russian-specific — see the docstring
+     speech = [b for b in blocks if b.get("kind") == "speech" and (b.get("text") or "").strip()]
+     if not speech:
+         return blocks, 0
+@@ -100,7 +134,20 @@
+         except Exception:  # noqa: BLE001 — additive: a downed/slow LLM just leaves the text as-is
+             continue
+         mapping.update(build_map(parse_names(raw)))
+-    if mapping:
+-        for b in speech:
+-            b["text"] = apply_map(b["text"], mapping)
+-    return blocks, len(mapping)
++    if not mapping:
++        return blocks, 0
++    out: list[dict] = []
++    applied = 0
++    for b in blocks:
++        if b.get("kind") != "speech" or not (b.get("text") or "").strip():
++            out.append(b)
++            continue
++        text, n = apply_map_n(b["text"], mapping)
++        if n:
++            nb = dict(b)  # copy ONLY what actually changed; the caller's dicts stay pristine
++            nb["text"] = text
++            out.append(nb)
++            applied += n
++        else:
++            out.append(b)
++    return out, applied

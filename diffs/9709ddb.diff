@@ -1,0 +1,129 @@
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -370,9 +370,17 @@
+     check("slug hit links canon with confidence 1.0",
+           repo.mentions[("rec-1", "Black Flag")]["artist_id"] == "artist-bf"
+           and repo.mentions[("rec-1", "Black Flag")]["confidence"] == 1.0)
++    # E1: the row is keyed by the CANON name once linked ("Ramones"), not by what the ASR
++    # heard ("The Ramones") — a mention that carries an artist_id and its mbid must not be
++    # published under a different label. The spoken form stays in surface_forms.
++    _ram = repo.mentions[("rec-1", "Ramones")]
+     check("trigram hit links canon with its sim",
+-          repo.mentions[("rec-1", "The Ramones")]["artist_id"] == "artist-r"
+-          and repo.mentions[("rec-1", "The Ramones")]["confidence"] == 0.72)
++          _ram["artist_id"] == "artist-r" and _ram["confidence"] == 0.72)
++    check("E1 linked mention is stored under the canon name",
++          ("rec-1", "The Ramones") not in repo.mentions)
++    check("E1 the spoken form survives as a surface form",
++          "The Ramones" in (_ram.get("surface_forms") or []),
++          str(_ram.get("surface_forms")))
+     check("unmatched mention stays UNLINKED (speech never creates canon)",
+           repo.mentions[("rec-1", "Squatweiler")]["artist_id"] is None
+           and not any(a.get("name") == "Squatweiler" for a in repo.artists.values()))
+@@ -394,6 +402,29 @@
+           repo.people[("rec-1", "Сева Новгородцев")]["status"] == "confirmed")
+ 
+     print()
++
++    # --- E1: a linked mention is stored under the CANON name -----------------------------
++    # REC-0f9d2aa6 published «The Frank and Walter» linked to *The Frank & Walters*
++    # (trigram 0.696) and «D-Line» linked to *Deee-Lite* carrying its real MusicBrainz id.
++    # The linker was right and the public label was wrong, with an mbid behind it making the
++    # wrong label look authoritative.
++    from app.pipeline.entities import mention_display
++
++    name, forms = mention_display(
++        "The Frank and Walter", ["The Frank and Walter"], "The Frank & Walters")
++    check("E1 linked mention takes the canon name", name == "The Frank & Walters", name)
++    check("E1 the spoken form is never lost", "The Frank and Walter" in forms, str(forms))
++
++    name2, forms2 = mention_display("Малако", None, None)
++    check("E1 an UNLINKED mention keeps the spoken name", name2 == "Малако", name2)
++    check("E1 unlinked still anchors on what was said", forms2 == ["Малако"], str(forms2))
++
++    name3, forms3 = mention_display("Малако", ["Малако"], "   ")
++    check("E1 a blank canon name does not blank the mention", name3 == "Малако", name3)
++
++    name4, forms4 = mention_display("Moloko", ["Малако", "Moloko"], "Moloko")
++    check("E1 surface forms are not duplicated", forms4.count("Moloko") == 1, str(forms4))
++    check("E1 every spoken variant is kept for the anchor", "Малако" in forms4, str(forms4))
+     if failures:
+         print(f"FAILED: {len(failures)} check(s): {failures}")
+         sys.exit(1)
+--- old/worker/app/pipeline/entities.py
++++ fix/worker/app/pipeline/entities.py
+@@ -477,3 +477,29 @@
+         music=merged.music,
+         artist_mentions=artist_mentions,
+     )
++
++
++def mention_display(
++    spoken: str, surface_forms: list[str] | None, canon_name: str | None
++) -> tuple[str, list[str]]:
++    """The name an artist mention is STORED under, and the forms that anchor it in the text.
++
++    Defect E1. `recording_artist_mentions` kept the name exactly as the ASR heard it while the
++    row already carried a canonical `artist_id` — so REC-0f9d2aa6 published «The Frank and
++    Walter» linked to *The Frank & Walters* (trigram 0.696), and «D-Line» linked to *Deee‐Lite*
++    with the real MusicBrainz id `83d401e8-…`. The linker was right and the label was wrong, in
++    public, with an mbid behind it making it look authoritative.
++
++    The rule: if a link is good enough to attach the artist and its mbid to the public graph,
++    it is good enough to carry the artist's name — letting the two disagree IS the defect. The
++    spoken form is never lost: it stays in `surface_forms`, which is what anchors the mention
++    to the words on the page, so a reader still sees what the host actually said.
++
++    Pure. `canon_name` is None when nothing was linked, and then nothing changes.
++    """
++    forms = list(surface_forms or [])
++    if spoken and spoken not in forms:
++        forms.append(spoken)
++    if not canon_name or not canon_name.strip():
++        return spoken, forms or [spoken]
++    return canon_name.strip(), forms or [spoken]
+--- old/worker/app/pipeline/runner.py
++++ fix/worker/app/pipeline/runner.py
+@@ -29,7 +29,13 @@
+ from app.pipeline.base import Stage
+ from app.pipeline.chunked import run_chunked
+ from app.pipeline.chunking import plan_chunks
+-from app.pipeline.entities import extract_entities, normalize_key, slugify, topic_is_name
++from app.pipeline.entities import (
++    extract_entities,
++    mention_display,
++    normalize_key,
++    slugify,
++    topic_is_name,
++)
+ from app.pipeline.finalize import finalize_transcribe
+ from app.pipeline.images import enrich_artist_images
+ from app.pipeline.mbid import enrich_recording_mbids
+@@ -614,18 +620,23 @@
+                 continue
+             artist_id: str | None = None
+             confidence: float | None = None
++            canon_name: str | None = None
+             artist = repo.find_artist_by_slug(slugify(mention.name))
+             if artist is not None and artist.get("status") == "active":
+                 artist_id, confidence = artist["id"], 1.0
++                canon_name = artist.get("name")
+             else:
+                 matches = repo.match_artists(mention.name)  # active canon only (RPC)
+                 best = matches[0] if matches else None
+                 if best and float(best.get("sim") or 0) >= s.entity_artist_sim_threshold:
+                     artist_id, confidence = best["id"], float(best.get("sim") or 0)
+-            repo.insert_artist_mention(
+-                rid, mention.name, mention.surface_forms or [mention.name],
+-                artist_id, confidence,
+-            )
++                    canon_name = best.get("name")
++            # E1: a linked mention is stored under the CANON name, with the spoken form kept
++            # in surface_forms (that is what anchors it in the text). Letting the label and
++            # the mbid disagree is the defect, not a safeguard.
++            display, forms = mention_display(
++                mention.name, mention.surface_forms, canon_name)
++            repo.insert_artist_mention(rid, display, forms, artist_id, confidence)
+             counts["artist_mentions_proposed"] += 1
+         return counts
+ 

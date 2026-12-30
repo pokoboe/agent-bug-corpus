@@ -1,0 +1,190 @@
+--- old/backend/app/repositories/public_repo.py
++++ fix/backend/app/repositories/public_repo.py
+@@ -53,6 +53,8 @@
+ _GENERIC_TOPICS = {
+     "radio show", "radio", "show", "music", "songs", "song", "rock and roll", "rock",
+ }
++
++SUNG_LYRICS = "sung_lyrics"  # a segment_type the product never shows
+ 
+ _DETAIL_SELECT = (
+     "*,transcripts(*),speakers(*),tracks(*,artists(slug,status)),"
+@@ -178,6 +180,10 @@
+     # Studio L5: overlay the moderator's speech-block corrections (text + boundary timing +
+     # reject) on top, matched by temporal overlap so they survive a re-transcribe.
+     reading_blocks = apply_reading_overrides(reading_blocks, row.get("reading_overrides") or [])
++    # No song lyrics anywhere (owner, 2026-09-30): the ASR's transcription of singing inside a
++    # song is not the show's content and not ours to publish. Dropped at the single assembly
++    # point, so the page, the Markdown and the JSON export all lose it together.
++    reading_blocks = [b for b in reading_blocks if b.get("segment_type") != SUNG_LYRICS]
+     if not editor:
+         # ADR-0040 belt-and-braces: RLS already hides `proposed` rows from anon, but the
+         # column-level editor contract is enforced HERE (the single assembly point).
+@@ -265,7 +271,8 @@
+         recording=Recording.model_validate(row),
+         reading=[ReadingBlock.model_validate(b) for b in reading_blocks],
+         segments=sorted(
+-            (TranscriptSegment.model_validate(t) for t in row.get("transcripts", [])),
++            (TranscriptSegment.model_validate(t) for t in row.get("transcripts", [])
++             if t.get("segment_type") != SUNG_LYRICS),
+             key=lambda s: s.start_sec,
+         ),
+         # SPEC-0017: the public payload names a voice only through a moderator-verified host
+--- old/backend/app/services/override_merge.py
++++ fix/backend/app/services/override_merge.py
+@@ -5,6 +5,11 @@
+ fields the client did not send keep the stored value. An explicit `None` is a real value: it
+ clears the field (for `text` it means "a human read this and kept the machine text", ADR-0040).
+ Every other column (the key, `created_by` = the last editor) always comes from the request.
++
++Only a HUMAN row is merged onto (`confirmed` / `rejected`). The same key can hold a machine
++suggestion (`proposed`, ADR-0040 / Phase A) — taking its text, artist or mbid into a confirmed
++row would publish an unconfirmed machine guess nobody approved (code review of c56ccf5). A save
++onto a proposed row starts from the request alone; the suggestion is superseded by the verdict.
+ """
+ 
+ from __future__ import annotations
+@@ -13,6 +18,7 @@
+ TRACK_FIELDS: tuple[str, ...] = (
+     "artist", "title", "album", "label", "mbid", "start_override", "end_override", "status",
+ )
++HUMAN_STATUSES = frozenset({"confirmed", "rejected"})
+ 
+ 
+ def merge_override_row(
+@@ -21,7 +27,7 @@
+     """`fresh` = the row built from the request; `sent` = the request's explicitly set fields;
+     `fields` = the correction columns that may keep a stored value."""
+     out = dict(fresh)
+-    if existing:
++    if existing and existing.get("status") in HUMAN_STATUSES:
+         for key in fields:
+             if key in fresh and key not in sent:
+                 out[key] = existing.get(key)
+--- old/shared/contracts/uploads.py
++++ fix/shared/contracts/uploads.py
+@@ -110,18 +110,37 @@
+         return self
+ 
+ 
++class ReadingOverrideSnapshot(BaseModel):
++    """An override row as it was before a batch — what its Undo writes back."""
++
++    start_sec: float
++    end_sec: float
++    text: str | None = Field(default=None, max_length=20_000)
++    start_override: float | None = None
++    end_override: float | None = None
++    status: Literal["confirmed", "rejected", "proposed"]
++
++
++class ReadingOverrideRestore(BaseModel):
++    """One key to put back: its previous row, or None = there was no row (delete)."""
++
++    start_sec: float
++    row: ReadingOverrideSnapshot | None = None
++
++
+ class ReadingOverrideBatchRequest(BaseModel):
+     """Body for POST /recordings/{id}/reading-overrides/batch (SPEC-0017 "Replace everywhere"):
+-    new texts for several blocks at once, plus block keys to revert (Undo of a batch whose blocks
+-    had no override before). One request, applied together."""
++    new CONFIRMED texts for several blocks, written as one statement; `restore` = the Undo, the
++    `previous` rows a batch returned (a superseded machine proposal comes back too)."""
+ 
+     items: list[ReadingOverrideBatchItem] = Field(default_factory=list, max_length=200)
+-    revert: list[float] = Field(default_factory=list, max_length=200)
++    restore: list[ReadingOverrideRestore] = Field(default_factory=list, max_length=200)
+ 
+ 
+ class ReadingOverrideBatchResult(BaseModel):
+     saved: int
+-    reverted: int
++    restored: int
++    previous: list[ReadingOverrideRestore] = Field(default_factory=list)
+ 
+ 
+ class EntityOverrideRequest(BaseModel):
+--- old/tooling/verify_editor_gating_unit.py
++++ fix/tooling/verify_editor_gating_unit.py
+@@ -47,6 +47,9 @@
+                  "играли Los Paranderos, а потом MC5 и The Fugs"},
+         {"t": 10.0, "end": 40.0, "kind": "music", "track_id": TRACK_ID,
+          "artist": "MC5", "title": "Tutti-Frutti"},
++        # owner, 2026-09-30: no song lyrics anywhere — the ASR's singing inside a song
++        {"t": 12.0, "end": 30.0, "kind": "speech", "speaker": 2, "segment_type": "sung_lyrics",
++         "text": "invented words that stand for a song"},
+     ],
+     # ADR-0036 §2 + ADR-0044: an UNCONFIRMED band named in speech anchors for the editor and
+     # must not reach an anonymous reader.
+@@ -259,6 +262,13 @@
+ anon2 = _detail(editor=False)  # transcripts present — gate must still strip
+ check("block confidence still None", all(b.confidence is None for b in anon2.reading))
+ check("boundary_confidence still None", all(b.boundary_confidence is None for b in anon2.reading))
++
++print("== no song lyrics (owner, 2026-09-30) ==")
++for _who, _p in (("anon", anon), ("editor", _detail(editor=True))):
++    check(f"{_who}: no sung_lyrics block in the reading",
++          not any(b.segment_type == "sung_lyrics" or "rootie" in (b.text or "")
++                  for b in _p.reading),
++          str([b.segment_type for b in _p.reading]))
+ 
+ print("== speaker names (SPEC-0017) ==")
+ check("anon never sees the editor-only name table's value",
+--- old/tooling/verify_override_merge.py
++++ fix/tooling/verify_override_merge.py
+@@ -32,7 +32,18 @@
+ def check(merge) -> list[str]:
+     bad: list[str] = []
+     for fields in (READING_FIELDS, TRACK_FIELDS):
+-        stored = {f: f"stored-{f}" for f in fields}
++        for stored_status in ("confirmed", "rejected", "proposed"):
++            stored = {f: f"stored-{f}" for f in fields} | {"status": stored_status}
++            # a machine suggestion (`proposed`) is never merged onto: nothing of it may reach a
++            # confirmed row (code review of c56ccf5 — a timing save published the machine text)
++            human = stored_status != "proposed"
++            bad += _one(merge, fields, stored, human)
++    return bad
++
++
++def _one(merge, fields, stored, human) -> list[str]:
++    bad: list[str] = []
++    if True:
+         for n in range(len(fields) + 1):
+             for sent in itertools.combinations(fields, n):
+                 for value in ("new", None):
+@@ -40,7 +51,8 @@
+                     for existing in (stored, None):
+                         out = merge(existing, fresh, set(sent), fields)
+                         for f in fields:
+-                            want = value if f in sent else (existing[f] if existing else None)
++                            keep = existing is not None and human
++                            want = value if f in sent else (existing[f] if keep else None)
+                             if out.get(f) != want:
+                                 bad.append(
+                                     f"{f}: sent={sorted(sent)} value={value!r} "
+@@ -54,7 +66,8 @@
+     bad = check(merge_override_row)
+     # the case that motivated it, by name
+     out = merge_override_row(
+-        {"text": "Sand", "start_override": None, "end_override": 40.0, "created_by": "first"},
++        {"text": "Sand", "start_override": None, "end_override": 40.0, "created_by": "first",
++         "status": "confirmed"},
+         {"text": None, "start_override": 37.9, "end_override": None, "created_by": "last"},
+         {"start_override"}, READING_FIELDS,
+     )
+@@ -62,6 +75,14 @@
+         bad.append(f"timing save wiped the text or the other edge: {out}")
+     if out["created_by"] != "last":
+         bad.append(f"created_by must be the last editor, not merged: {out}")
++    # the reviewer's case: only a machine proposal is stored under the key
++    out = merge_override_row(
++        {"text": "Peaches", "start_override": None, "end_override": None, "status": "proposed"},
++        {"text": None, "start_override": 12.0, "end_override": None, "status": "confirmed"},
++        {"start_override", "status"}, READING_FIELDS,
++    )
++    if out["text"] is not None:
++        bad.append(f"a timing save confirmed the machine's proposed text: {out}")
+     for b in bad[:10]:
+         print("FAIL", b)
+     print("verify_override_merge:", "OK" if not bad else f"{len(bad)} failures")

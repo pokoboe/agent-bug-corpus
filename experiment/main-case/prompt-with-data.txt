@@ -1,0 +1,15 @@
+You are checking one function of a system that turns recordings of radio shows into a published
+text archive: who speaks, what they say, which songs are played. The function is `restrand_gap_splits` in `target.py` (`settings.py` holds the production settings).
+Its existing tests pass. It may or may not contain defects; you are not told.
+
+Stay inside the current directory. Do not look for other copies of this code anywhere.
+
+Method: run it on real data. `inputs.json` holds real stored production inputs: a list of {"recording", "args"}, call it as `restrand_gap_splits(**args, settings=settings)`. Write a small script, run the function on them with `python`, print what it changes or decides, and read the output yourself the way an editor of the archive would. Look for results that are wrong. Do not invent synthetic inputs to hunt for defects. Do not print whole files; keep each output under about 200 lines.
+
+When done, write `findings.json`: a JSON list, most serious first, at most 5 entries, only defects you would
+ask the author to fix (wrong results a reader or editor of the archive would suffer from; not style, not
+speed). An empty list is a valid answer. Each entry:
+{"title": ..., "input": ..., "actual": ..., "expected": ..., "why": ..., "repro": "repro_1.py"}
+For each entry write that repro script: it imports from `target` (and `settings` if present), calls `restrand_gap_splits` with
+its input written inline, and exits with code 1 if the defect is present and 0 if it is not. It must not
+depend on anything else in `target`. End with one sentence; the files are the result.

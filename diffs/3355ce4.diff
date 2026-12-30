@@ -1,0 +1,121 @@
+--- old/backend/app/services/entity_anchors.py
++++ fix/backend/app/services/entity_anchors.py
+@@ -54,12 +54,20 @@
+         # wiki slug (merged/rejected canon rows contribute nothing — dead links).
+         artist = p.get("artists") or {}
+         active = artist.get("status") == "active"
++        # E5: the HOST canon row needs the same guard the artist one has. `hosts.status` allows
++        # merged/rejected, and `/hosts/:slug` resolves through an active-only view, so a slug
++        # taken unconditionally is a public link to a 404. Fails CLOSED — a row whose `status`
++        # was not selected is not active, or the defect returns silently the next time someone
++        # edits the embed (which is exactly how it got here: `hosts(name,slug)` did not fetch it).
++        host = p.get("hosts") or {}
++        host_active = host.get("status") == "active"
+         out.append({
+             "kind": "person", "entity_id": p["id"], "status": p.get("status") or "proposed",
+             # ADR-0044: what the archive calls this person, which a rename or an MB link
+             # changes and the matched surface does not.
+             "name": (p.get("name") or "").strip(),
+-            "slug": (p.get("hosts") or {}).get("slug"), "canonical_id": p.get("host_id"),
++            "slug": host.get("slug") if host_active else None,
++            "canonical_id": p.get("host_id") if host_active else None,
+             "confidence": p.get("confidence"),
+             "mbid": artist.get("mbid") if active else None,
+             "musician": bool(p.get("is_musician")),
+@@ -106,6 +114,12 @@
+         if not artist or not aid or str(aid) in seen_artists:
+             continue
+         seen_artists.add(str(aid))
++        # E5, same rule: a rejected canon row keeps its slug, and `/artists/:slug` resolves
++        # through `public_artists` (`where status='active'`). The three rejected rows on this
++        # archive are F1/F4's false tracks — the mechanism is live even though no track points
++        # at one today.
++        tr_artist = tr.get("artists") or {}
++        tr_active = tr_artist.get("status") == "active"
+         out.append({
+             # E4: machine output, and labelled as such. This read `"confirmed"` as a literal
+             # until 2026-09-11, which shipped every Shazam guess to anonymous readers as
+@@ -116,8 +130,8 @@
+             # entered the canon permanently from one bad probe inside El Tangao.
+             "kind": "artist", "entity_id": aid, "status": "proposed",
+             "name": (artist or "").strip(),
+-            "slug": tr.get("artist_slug") or (tr.get("artists") or {}).get("slug"),
+-            "canonical_id": aid,
++            "slug": (tr.get("artist_slug") or tr_artist.get("slug")) if tr_active else None,
++            "canonical_id": aid if tr_active else None,
+             "confidence": None, "mbid": None,  # artist MBID lights up in Phase 4
+             "forms": [artist],
+         })
+--- old/tooling/verify_entity_anchors_unit.py
++++ fix/tooling/verify_entity_anchors_unit.py
+@@ -43,7 +43,12 @@
+      "topics": {"name": "punk rock", "slug": "punk-rock"}},
+ ]
+ TRACKS = [
+-    {"artist": "The Fugs", "artist_id": A_ID, "artist_slug": "the-fugs"},
++    # SPEC-0004: production selects `tracks(*,artists(slug,status))` and `tracks` has no
++    # `artist_slug` column, so the embed is where the slug really comes from. The fixture
++    # carried a bare `artist_slug` and no embed, which is a shape production never produces —
++    # and it meant the E5 guard could be added without a single check noticing.
++    {"artist": "The Fugs", "artist_id": A_ID,
++     "artists": {"slug": "the-fugs", "status": "active"}},
+     {"artist": "Безымянные", "artist_id": None},  # no canonical -> skipped
+ ]
+ 
+@@ -153,6 +158,56 @@
+ annotate_anchors(blocks, [], [], [])
+ check("no entities -> annotate is a no-op", len(blocks[0]["anchors"]) == 2)
+ 
++print("== SPEC-0004 / E5: a dead canon row contributes no link ==")
++# The artist_mention branch has guarded this since Phase 4, with the comment "merged/rejected
++# canon rows still contribute nothing — dead links". The person and track-artist branches did
++# not, and could not: `hosts(name,slug)` and `tracks(*,artists(slug))` never fetched `status`.
++# `/hosts/:slug` and `/artists/:slug` both resolve through active-only views, so an unguarded
++# slug is a public link to a 404.
++
++
++def _person(host):
++    return [{"id": str(uuid4()), "name": "Иван Иванов", "status": "confirmed",
++             "surface_forms": ["Иван Иванов"], "host_id": "h-1", "hosts": host}]
++
++
++def _track(embed):
++    return [{"artist": "The Fugs", "artist_id": A_ID, "artists": embed}]
++
++
++_live = _entity_index(_person({"slug": "ivan", "status": "active"}), [], [])[0]
++check("host ACTIVE -> the anchor links", _live["slug"] == "ivan" and _live["canonical_id"],
++      str(_live))
++for _st in ("merged", "rejected"):
++    _dead = _entity_index(_person({"slug": "ivan", "status": _st}), [], [])[0]
++    check(f"host {_st.upper()} -> no slug, no canonical id",
++          _dead["slug"] is None and _dead["canonical_id"] is None, str(_dead))
++    # The anchor itself must survive: the moderator still needs to see the mention, and the
++    # reader still gets the name. Only the LINK goes.
++    check(f"host {_st.upper()} -> the anchor still exists and still carries the name",
++          _dead["kind"] == "person" and _dead["name"] == "Иван Иванов", str(_dead))
++
++# Fail CLOSED. `status` absent means "not selected", and treating that as active is exactly how
++# this defect was born — the embed did not fetch the column for a year and nothing complained.
++_nostatus = _entity_index(_person({"slug": "ivan"}), [], [])[0]
++check("host with NO status key -> fails closed, no slug", _nostatus["slug"] is None,
++      str(_nostatus))
++_nohost = _entity_index(_person(None), [], [])[0]
++check("person with no host row at all -> no slug", _nohost["slug"] is None, str(_nohost))
++
++_ta_live = [e for e in _entity_index([], [], _track({"slug": "fugs", "status": "active"}))
++            if e["kind"] == "artist"][0]
++check("track artist ACTIVE -> the anchor links",
++      _ta_live["slug"] == "fugs" and _ta_live["canonical_id"] == A_ID, str(_ta_live))
++_ta_dead = [e for e in _entity_index([], [], _track({"slug": "fugs", "status": "rejected"}))
++            if e["kind"] == "artist"][0]
++check("track artist REJECTED -> no slug, no canonical id",
++      _ta_dead["slug"] is None and _ta_dead["canonical_id"] is None, str(_ta_dead))
++check("track artist REJECTED -> the anchor still exists",
++      _ta_dead["kind"] == "artist" and _ta_dead["name"] == "The Fugs", str(_ta_dead))
++_ta_none = [e for e in _entity_index([], [], _track(None)) if e["kind"] == "artist"][0]
++check("track artist with no embed -> fails closed", _ta_none["slug"] is None, str(_ta_none))
++
+ print()
+ if FAILURES:
+     print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

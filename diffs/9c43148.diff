@@ -1,0 +1,269 @@
+--- old/tooling/verify_music_canon_unit.py
++++ fix/tooling/verify_music_canon_unit.py
+@@ -176,7 +176,11 @@
+         ("Martires Del Compas", "Mártires del Compás", True, "accents and case only"),
+         ("Lena Franca", "Lena França", True, "a cedilla"),
+         ("The Frank & Walters", "The Frank and Walters", True, "& is and"),
+-        ("The Ladytron", "Ladytron", True, "a leading article"),
++        ("The Ladytron", "Ladytron", False, "an article CHANGES the act - Les Paul / Paul"),
++        ("Les Paul", "Paul", False, "the article rule accepted this; it is a different person"),
++        ("El Guincho", "Guincho", False, "same trap in Spanish"),
++        ("!!!", "+/-", False, "two real acts that BOTH fold to nothing"),
++        ("Зоопарк", "Зоопарк", True, "Cyrillic must match itself"),
+         ("Warm", "Warm", True, "identical"),
+         ("Towa Tei & UA", "TOWA TEI", False, "a COLLABORATION collapsed into one act"),
+         ("Zoopark", "Зоопарк", False, "a cross-script link is a moderator's call"),
+--- old/worker/app/pipeline/mbid.py
++++ fix/worker/app/pipeline/mbid.py
+@@ -114,22 +114,24 @@
+ # for that catalogue are largely absent from MusicBrainz.
+ 
+ 
+-_LEAD_ARTICLES = ("the ", "a ", "an ", "le ", "la ", "les ", "el ", "los ", "il ", "lo ")
+-
+-
+ def _fold_act(name: str) -> str:
+-    """Case, accents, punctuation and `&`/`and` folded away; a leading article dropped."""
++    """Case, accents, punctuation and `&`/`and` folded away. Nothing else.
++
++    The first version also dropped a leading article from BOTH sides, which does not narrow a
++    spelling difference — it changes who the act is: "Les Paul" folds to "paul", "El Guincho"
++    to "guincho", "Lo Fidelity Allstars" to "fidelity allstars", and each of those will
++    fold-match a genuinely different MusicBrainz artist. The docstring even cited
++    «The Ladytron» -> Ladytron as something "not ours to decide silently" while the code
++    accepted it and the unit check asserted it. Removed: an article difference changes the
++    identity, so it is a moderator's call like any other.
++    """
+     import re
+     import unicodedata
+ 
+     t = unicodedata.normalize("NFKD", name or "").casefold().replace("ё", "е")
+     t = "".join(c for c in t if not unicodedata.combining(c))
+     t = t.replace("&", " and ")
+-    t = " ".join(re.sub(r"[^\w\s]", " ", t, flags=re.UNICODE).split())
+-    for art in _LEAD_ARTICLES:
+-        if t.startswith(art):
+-            return t[len(art):]
+-    return t
++    return " ".join(re.sub(r"[^\w\s]", " ", t, flags=re.UNICODE).split())
+ 
+ 
+ def _same_act(want: str, got: str) -> bool:
+@@ -142,31 +144,69 @@
+     forbids ("never heuristic &/feat. splits"). It also matched «The Ladytron» to Ladytron,
+     which may well be right and is still not ours to decide silently.
+ 
+-    So: equal after folding case, accents, punctuation, `&`/`and` and a leading article —
+-    nothing else. That keeps the diacritic and spelling repairs this pass exists for
+-    (Martires Del Compas -> Mártires del Compás, Lena Franca -> Lena França) and refuses
+-    everything that changes WHO the act is. A cross-script link (Zoopark -> Зоопарк) is
+-    refused too: probably right, still a moderator's call.
+-    """
+-    return bool(want and got) and _fold_act(want) == _fold_act(got)
++    So: equal after folding case, accents, punctuation and `&`/`and` — nothing else. That
++    keeps the differences this pass exists to see through (Martires Del Compas / Mártires del
++    Compás, Lena Franca / Lena França) and refuses everything that changes WHO the act is. A
++    cross-script pair (Zoopark / Зоопарк) and an article difference (The Ladytron / Ladytron)
++    are both refused: probably right, still a moderator's call.
++    """
++    a, b = _fold_act(want), _fold_act(got)
++    # An EMPTY fold is not a match. `_fold_act` strips every non-word character, so the
++    # real acts "!!!" and "+/-" both fold to "" and matched each other — and any MB row
++    # whose name is punctuation-only. `_title_ok` guards this on its own path; this did
++    # not.
++    return bool(a) and a == b
+ 
+ 
+ def resolve_artist_mbid(name: str, s) -> tuple[str, str] | None:
+-    """(mbid, canonical name) for an artist NAME, or None. Verified, never trusted blindly."""
+-    from app.pipeline.announce import _mb_get
+-
+-    if not (name or "").strip():
++    """(mbid, canonical name) for an artist NAME, or None.
++
++    Refuses AMBIGUITY: if more than one of MusicBrainz's hits folds to the same act, that is a
++    homonym set — "Warm", "Air" and "Mellow" each have several distinct MB artists — and
++    taking the search's first would mint one at random, which `images.py` then turns into that
++    artist's permanent public portrait.
++
++    The query goes through `_lucene`, quoted. Without it any name carrying a Lucene
++    metacharacter (AC/DC, Sunn O))), !!!, a trailing backslash) makes MB answer 400, `_mb_get`
++    swallows it, and a resolvable artist is scored unresolvable forever with no error counted
++    anywhere — the failure `_lucene` exists to prevent, which the recording resolver already
++    avoided.
++    """
++    from app.pipeline.announce import _lucene, _mb_get
++
++    q = _lucene(name or "")
++    if not q:
+         return None
+-    for row in (_mb_get("artist", {"query": name, "limit": 5}, s).get("artists") or []):
+-        got = row.get("name") or ""
+-        if row.get("id") and _same_act(name, got):
+-            return row["id"], got
+-    return None
++    hits = [
++        (row["id"], row.get("name") or "")
++        for row in (_mb_get("artist", {"query": f'artist:"{q}"', "limit": 5}, s)
++                    .get("artists") or [])
++        if row.get("id") and _same_act(name, row.get("name") or "")
++    ]
++    return hits[0] if len(hits) == 1 else None
++
++
++def _title_same(want: str, got: str) -> bool:
++    """Unicode-aware title equality, folded the same way an act name is.
++
++    `announce._title_ok` cannot be reused here: it scrubs with `[^a-z0-9 ]`, which is right
++    for the Latin-only Shazam path it was written for and fatal on this one — ANY Cyrillic
++    title reduces to an empty token set, so «Зоопарк» would fail to match «Зоопарк». This
++    pass runs over the whole tracklist of a Russian-first archive.
++    """
++    return _same_act(want, got)
+ 
+ 
+ def resolve_recording_mbid(artist: str, title: str, s) -> tuple[str, str] | None:
+-    """(mbid, canonical title) for a recording, using the artist as context."""
+-    from app.pipeline.announce import _lucene, _mb_get, _title_ok
++    """(mbid, canonical title) for a recording, using the artist as context.
++
++    BOTH sides are verified. The first version checked only the title, dropping the
++    `_artist_ok` half that `announce.mb_resolve` requires on this very query shape — and MB's
++    phrase clause matches any credit CONTAINING the token, so `artist:"Warm"` happily returns
++    Warm Sounds or Warmduscher. `mb_resolve` proposes; this WRITES, so it verifies more, not
++    less.
++    """
++    from app.pipeline.announce import _lucene, _mb_get
+ 
+     qt = _lucene(title or "")
+     if not qt:
+@@ -175,41 +215,76 @@
+     query = f'recording:"{qt}" AND artist:"{qa}"' if qa else f'recording:"{qt}"'
+     for row in (_mb_get("recording", {"query": query, "limit": 5}, s).get("recordings") or []):
+         got = row.get("title") or ""
+-        if row.get("id") and _title_ok(title, got):
++        credit = ((row.get("artist-credit") or [{}])[0].get("name")) or ""
++        if row.get("id") and _title_same(title, got) and _same_act(artist, credit):
+             return row["id"], got
+     return None
+ 
+ 
+-def enrich_entity_mbids(client, recording_id: str, s=None) -> dict:
++def enrich_entity_mbids(client, recording_id: str, s=None, on_link=None) -> dict:
+     """Link this recording's tracks and canonical artists to MusicBrainz BY NAME.
+ 
+-    Two writes, both additive and both verified before they happen:
+-
+-    * `tracks.mbid` — only when still NULL, so the ISRC path (which answers a stricter
+-      question) always wins and this never overwrites it.
+-    * `artists.mbid` — and, when MusicBrainz spells the act differently, `artists.name` is
+-      corrected to the canonical spelling. That is defect A2/E1: the linker was already right
+-      once and nothing wrote the name back, so the archive kept «D-Line» while holding
+-      Deee-Lite's real mbid.
+-
+-    A REJECTED artist is never touched: a moderator's verdict outranks a match.
++    ADDITIVE ONLY. Two writes, both invisible to a reader:
++
++    * `tracks.mbid` — only when NULL, and only when the ISRC path can no longer claim the row
++      (no ISRC, or one MusicBrainz has already said it does not know).
++      `enrich_recording_mbids` selects on `mbid IS NULL`, so writing here first would lock the
++      stricter answer out for good — and nothing on the row records which path minted the id.
++    * `artists.mbid` — only when NULL, only on an `active` row, and only when no OTHER artist
++      already holds that mbid. `artists` has no unique index on mbid, and the moderation path
++      resolves by `.eq("mbid", ...).limit(1)`, so two rows sharing one identity would make
++      that lookup arbitrary.
++
++    **It does NOT rename anything.** The first version corrected `artists.name` to
++    MusicBrainz's spelling and that was wrong twice over: it left `artists.slug` — the
++    documented canonical KEY that both the resolver and the moderation mirror look rows up by
++    — pointing at the old name, so «The Frank & Walters» became "The Frank and Walters" with
++    slug `the-frank-walters` and the next moderator to link that act would have created a
++    duplicate canon row. And a public, archive-wide name change with no proposal, no journal
++    row and no revert path contradicts the policy every other name-changing path in this repo
++    follows (ADR-0040: proposals only, a human confirms). Four rows were renamed on the live
++    archive before the code review caught it; they were reverted. Canonical-name repair
++    belongs in the ADR-0040 proposal path, and the mbid this pass attaches is what makes that
++    repair possible.
++
++    `on_link(kind, row, hit)` is called before each write, so a dry-run tool can preview
++    exactly what the pass would do without forking it.
+     """
+     s = s or get_settings()
+-    counts = {"entity_mbid_tracks": 0, "entity_mbid_artists": 0, "entity_names_corrected": 0}
++    counts = {"entity_mbid_tracks": 0, "entity_mbid_artists": 0, "entity_mbid_skipped": 0}
+     if not s.mbid_enrichment_enabled:
+         return counts
+ 
+     tracks = (
+-        client.table("tracks").select("id, artist, title, mbid, artist_id")
++        client.table("tracks").select("id, artist, title, mbid, isrc, artist_id")
+         .eq("recording_id", recording_id).execute().data or []
+     )
++    # One memo per run. There is no persistent cache for the NAME path (the ISRC path has
++    # `isrc_mbid_cache`), so a track that does not resolve is re-queried on every future run —
++    # a real cost against a 1.1 s-gated community service, and the reason duplicate
++    # (artist, title) pairs are at least not queried twice within one run.
++    memo: dict[tuple, object] = {}
++
++    def _recording(artist, title):
++        key = ("rec", artist, title)
++        if key not in memo:
++            memo[key] = resolve_recording_mbid(artist, title, s)
++        return memo[key]
++
+     for t in tracks:
+         if t.get("mbid") or not (t.get("title") and t.get("artist")):
+             continue
+-        hit = resolve_recording_mbid(t["artist"], t["title"], s)
+-        if hit:
+-            client.table("tracks").update({"mbid": hit[0]}).eq("id", t["id"]).execute()
+-            counts["entity_mbid_tracks"] += 1
++        if t.get("isrc") and not _isrc_exhausted(client, t["isrc"]):
++            # The ISRC path still owns this row and answers a stricter question.
++            counts["entity_mbid_skipped"] += 1
++            continue
++        hit = _recording(t["artist"], t["title"])
++        if not hit:
++            continue
++        if on_link:
++            on_link("track", t, hit)
++        client.table("tracks").update({"mbid": hit[0]}).eq("id", t["id"]).execute()
++        counts["entity_mbid_tracks"] += 1
+ 
+     seen: set[str] = set()
+     for t in tracks:
+@@ -221,13 +296,28 @@
+                .eq("id", aid).limit(1).execute().data or [None])[0]
+         if not row or row.get("mbid") or row.get("status") != "active":
+             continue
+-        hit = resolve_artist_mbid(row["name"], s)
++        key = ("art", row["name"])
++        if key not in memo:
++            memo[key] = resolve_artist_mbid(row["name"], s)
++        hit = memo[key]
+         if not hit:
+             continue
+-        patch = {"mbid": hit[0]}
+-        if hit[1] and hit[1] != row["name"]:
+-            patch["name"] = hit[1]
+-            counts["entity_names_corrected"] += 1
+-        client.table("artists").update(patch).eq("id", aid).execute()
++        taken = (client.table("artists").select("id").eq("mbid", hit[0])
++                 .limit(1).execute().data or [])
++        if taken:
++            # Another canon row already IS this act. Linking both would make the moderation
++            # lookup arbitrary; merging them is a moderator's decision, not this pass's.
++            counts["entity_mbid_skipped"] += 1
++            continue
++        if on_link:
++            on_link("artist", row, hit)
++        client.table("artists").update({"mbid": hit[0]}).eq("id", aid).execute()
+         counts["entity_mbid_artists"] += 1
+     return counts
++
++
++def _isrc_exhausted(client, isrc: str) -> bool:
++    """Has MusicBrainz already said it does not know this ISRC?"""
++    rows = (client.table("isrc_mbid_cache").select("status")
++            .eq("isrc", (isrc or "").strip().upper()).limit(1).execute().data or [])
++    return bool(rows) and rows[0].get("status") == "not_found"

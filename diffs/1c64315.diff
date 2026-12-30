@@ -1,0 +1,135 @@
+--- old/tooling/verify_hallucinations_unit.py
++++ fix/tooling/verify_hallucinations_unit.py
+@@ -162,4 +162,15 @@
+ ):
+     ok(not is_hallucination(_t), f"real speech kept: {_t[:32]!r}")
+ 
++# The stretched-run rule DELETES a segment, so its false positives are the expensive half.
++# Both of these were shipped as dropped by the first version of the rule (found in review):
++#   - two held-out letters among five tokens took «мы победили» with them;
++#   - a phone number is not a decoder loop — digits are excluded from the pattern now.
++for _t in (
++    "Ааааа, мммм, понятно, мы победили",
++    "Звоните 1000000 или 2000000",
++    "Аааа, ммм, это очень хорошая пластинка, слушаем",
++):
++    ok(not is_hallucination(_t), f"real speech survives the stretched rule: {_t[:34]!r}")
++
+ print(f"\nverify_hallucinations_unit: OK ({checks} checks)")
+--- old/worker/app/pipeline/hallucinations.py
++++ fix/worker/app/pipeline/hallucinations.py
+@@ -96,9 +96,11 @@
+     return len(toks) >= 2 and len(toks[0]) == 1 and all(t == toks[0] for t in toks)
+ 
+ 
+-# A letter held for four or more characters. No Russian or English WORD does this; a decoder
+-# stuck on a vowel over music does it constantly.
+-_STRETCHED = re.compile(r"(.)\1{3,}")
++# A LETTER held for four or more characters. Digits are excluded on purpose: 1000000 is a
++# number a host reads out, not a decoder stuck on a vowel, and counting it deleted the
++# whole of «Звоните 1000000 или 2000000». No Russian or English word holds a letter that
++# long; a decoder stuck over music does it constantly.
++_STRETCHED = re.compile(r"([^\W\d_])\1{3,}")
+ 
+ 
+ def _is_stretched_run(norm: str) -> bool:
+@@ -116,7 +118,13 @@
+     if not toks:
+         return False
+     stretched = sum(1 for t in toks if _STRETCHED.search(t))
+-    return stretched >= 2 or (stretched == 1 and len(toks) <= 2)
++    if stretched == 1:
++        return len(toks) <= 2
++    # Two held-out letters are not enough on their own. «Ааааа, мммм, понятно, мы победили»
++    # has five tokens and two stretched ones, and the first version of this rule deleted the
++    # whole line — «мы победили» with it. Dropping a segment is destructive, so the bar is
++    # what the segment mostly IS, not what it merely contains.
++    return stretched >= 2 and stretched * 2 >= len(toks)
+ 
+ 
+ def is_hallucination(text: str) -> bool:
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -248,7 +248,12 @@
+     probability-weighted majority over multiple host-talk windows is robust. Best-effort:
+     falls back to Whisper's per-chunk auto-detect (None) on any error."""
+     s = get_settings()
+-    windows = _language_windows(samples, structure, s.whisper_lang_detect_windows)
++    # OFF the event loop: this now runs Silero over the WHOLE recording (~9 s per 45 min,
++    # so ~30 s on a 2-3 h show). Every other whole-file pass in the runner is dispatched
++    # the same way, and blocking here would stall the ADR-0017 lease heartbeat and freeze
++    # any co-running job.
++    windows = await asyncio.to_thread(
++        _language_windows, samples, structure, s.whisper_lang_detect_windows)
+     # A vote needs voters. With one window this is not a vote, it is a single 30 s sample
+     # deciding a whole show — and on a music-heavy programme that sample lands on sung
+     # vocals (REC-0f9d2aa6: the only qualifying region was 5.0 s at the tail of an
+--- old/worker/app/pipeline/stages/music.py
++++ fix/worker/app/pipeline/stages/music.py
+@@ -14,7 +14,6 @@
+ import asyncio
+ import io
+ import time
+-import warnings
+ import wave
+ 
+ import numpy as np
+@@ -47,6 +46,24 @@
+     return _shazam
+ 
+ 
++def _audio_segment(wav: bytes):
++    """A pydub AudioSegment built straight from our own 16-bit PCM — no decoder, no subprocess.
++
++    `_to_wav_bytes` wrote this buffer, so its parameters are known and `wave` (stdlib) reads the
++    frames back without touching ffmpeg.
++    """
++    from pydub import AudioSegment
++
++    with wave.open(io.BytesIO(wav), "rb") as r:
++        frames = r.readframes(r.getnframes())
++        return AudioSegment(
++            data=frames,
++            sample_width=r.getsampwidth(),
++            frame_rate=r.getframerate(),
++            channels=r.getnchannels(),
++        )
++
++
+ async def recognize_window(shazam, wav: bytes, engine: str = "python") -> dict:
+     """One Shazam lookup for a WAV window, via the chosen SIGNATURE generator.
+ 
+@@ -71,9 +88,16 @@
+     """
+     if (engine or "python").lower() == "rust":
+         return await shazam.recognize(wav)
+-    with warnings.catch_warnings():  # the deprecation notice would fire once per window
+-        warnings.simplefilter("ignore", DeprecationWarning)
+-        return await shazam.recognize_song(wav)
++    # Hand `recognize_song` a ready AudioSegment, never the WAV bytes. Given bytes it calls
++    # `pydub.AudioSegment.from_file(BytesIO(...))` with no format, which cannot recognise a
++    # headerless buffer and falls through to an ffprobe + ffmpeg SUBPROCESS PER WINDOW. This
++    # archive decodes with PyAV precisely so no ffmpeg is required (ROADMAP), and the music
++    # stage is `best_effort`, so on a worker without ffmpeg every window would raise, be
++    # swallowed, and the recording would land with ZERO tracks and no error — the exact silent
++    # failure this whole investigation was about. Building the segment from the PCM we already
++    # have skips the probe entirely and is measurably the same answer (Moloko, verified).
++    seg = _audio_segment(wav)
++    return await shazam.recognize_song(seg)
+ 
+ 
+ def reuse_tracks_from_db(rows) -> list[dict]:
+@@ -183,7 +207,12 @@
+             # probes spread over that song all return El Tangao, and both probes of that very
+             # block do too. One window is not evidence; the second one is nearly free and it is
+             # what lets `dedup_tracks`' outlier smoothing and the region vote see a majority.
+-            if len(out) < 2 and (seg["end"] - seg["start"]) >= 2 * sample_len / sr:
++            # The first probe sits at `start + intro_skip`, so two NON-OVERLAPPING
++            # windows need 2*window + skip, not 2*window. At the old bar a 40 s block
++            # produced probes at +8 s and +20 s sharing 40% of their audio — weak
++            # corroboration exactly where this fix is aimed.
++            if (len(out) < 2
++                    and (seg["end"] - seg["start"]) >= 2 * sample_len / sr + skip):
+                 tail = int(max(seg["start"], seg["end"] - sample_len / sr) * sr)
+                 tail = max(0, min(tail, total - 1))
+                 if not out or tail != out[-1]:

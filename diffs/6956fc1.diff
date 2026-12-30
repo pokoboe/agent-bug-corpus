@@ -1,0 +1,132 @@
+--- old/backend/app/repositories/public_repo.py
++++ fix/backend/app/repositories/public_repo.py
+@@ -97,6 +97,22 @@
+ def _am_active(am: dict) -> bool:
+     """True when the mention's linked artists-canon row is active (usable link)."""
+     return (am.get("artists") or {}).get("status") == "active"
++
++
++def _track_artist_confirmed(track: dict) -> bool:
++    """Has a HUMAN verified this track's artist? Today: never — and that is the honest answer.
++
++    `tracks.artist_id` is written by the worker's canon loop and by nothing else; the only
++    moderator action that touches a track's artist is a `track_overrides` row, and
++    `fusion.apply_track_overrides` sets `artist_id = None` when it applies one, so a corrected
++    artist produces no anchor at all. Measured 2026-09-11: all 41 track rows are `provider`
++    `shazam` or `unrecognized`, and every one of the 37 carrying an `artist_id` is `shazam`.
++
++    A NULL `artist` on a confirmed override means "leave the machine value", NOT "I checked
++    this" — reading a missing value as a human assertion is how E4 would come back in a subtler
++    form. So this returns False until a real per-artist verdict exists to read.
++    """
++    return False
+ 
+ 
+ def assemble_recording_detail(
+@@ -168,6 +184,7 @@
+     ]
+     anchor_mentions = row.get("recording_artist_mentions", [])
+     anchor_topics = row.get("recording_topics", [])
++    anchor_tracks = merged
+     if not editor:
+         # ADR-0044: an anonymous reader sees a mention rendered in its RESOLVED spelling, and
+         # only when a human has confirmed it — the gate `recording_artist_mentions` already
+@@ -180,7 +197,17 @@
+         anchor_people = [p for p in anchor_people if p.get("status") == "confirmed"]
+         anchor_mentions = [m for m in anchor_mentions if m.get("status") == "confirmed"]
+         anchor_topics = []
+-    annotate_anchors(reading_blocks, anchor_people, anchor_topics, merged, anchor_mentions)
++        # E4 / SPEC-0003. The tracklist was the one list handed to the pass UNFILTERED, and
++        # `_entity_index` labelled every track artist `confirmed` as a literal — so Shazam's
++        # answers reached anonymous readers as `verified: true`. Nothing human ever sets
++        # `tracks.artist_id`: the worker's canon loop does, and `apply_track_overrides` NULLS
++        # it the moment a moderator corrects the artist, so a human verdict yields NO anchor.
++        # Every track-artist entry is therefore machine output and none of them is publishable
++        # under ADR-0044's "confirmed only". Filtering here rather than dropping the argument
++        # keeps the shape of the other three gates — and keeps this line meaningful if track
++        # artists ever become confirmable.
++        anchor_tracks = [t for t in merged if _track_artist_confirmed(t)]
++    annotate_anchors(reading_blocks, anchor_people, anchor_topics, anchor_tracks, anchor_mentions)
+     if not editor:
+         # The editor-only signals that rode along with the anchor before it was public: the
+         # canonical-link trigram sim, and GLiNER's zero-shot musician guess.
+--- old/backend/app/services/entity_anchors.py
++++ fix/backend/app/services/entity_anchors.py
+@@ -107,7 +107,14 @@
+             continue
+         seen_artists.add(str(aid))
+         out.append({
+-            "kind": "artist", "entity_id": aid, "status": "confirmed",
++            # E4: machine output, and labelled as such. This read `"confirmed"` as a literal
++            # until 2026-09-11, which shipped every Shazam guess to anonymous readers as
++            # `verified: true`. Nothing human ever sets `tracks.artist_id` — the worker's canon
++            # loop does, and `fusion.apply_track_overrides` NULLS it the moment a moderator
++            # corrects the artist, so the one case where a human HAS spoken is the case that
++            # yields no anchor at all. `F1` is what the false claim costs: `kohei-tanaka`
++            # entered the canon permanently from one bad probe inside El Tangao.
++            "kind": "artist", "entity_id": aid, "status": "proposed",
+             "name": (artist or "").strip(),
+             "slug": tr.get("artist_slug") or (tr.get("artists") or {}).get("slug"),
+             "canonical_id": aid,
+--- old/tooling/verify_editor_gating_unit.py
++++ fix/tooling/verify_editor_gating_unit.py
+@@ -27,7 +27,7 @@
+         FAILURES.append(name)
+ 
+ 
+-REC_ID, TRACK_ID = str(uuid4()), str(uuid4())
++REC_ID, TRACK_ID, ARTIST_ID = str(uuid4()), str(uuid4()), str(uuid4())
+ 
+ _ROW = {
+     "id": REC_ID,
+@@ -41,7 +41,7 @@
+          # Every surface an assertion below calls ABSENT must occur here, or the assertion
+          # is inert — it passes because nothing could have matched, not because a gate held.
+          "text": "привет от Tuli Kupferberg про punk, а с ним Эд Сандерс и Secret Host, "
+-                 "играли Los Paranderos"},
++                 "играли Los Paranderos, а потом MC5"},
+         {"t": 10.0, "end": 40.0, "kind": "music", "track_id": TRACK_ID,
+          "artist": "MC5", "title": "Tutti-Frutti"},
+     ],
+@@ -60,9 +60,13 @@
+     ],
+     "speakers": [],
+     "tracks": [
++        # E4 / SPEC-0003: `artist_id` is what makes `_entity_index` emit a track-artist
++        # entry at all, and "MC5" is in the block text above — both are required or the
++        # assertion that anon carries NO artist anchor passes because nothing could match.
+         {"id": TRACK_ID, "recording_id": REC_ID, "start_sec": 10.0, "end_sec": 40.0,
+          "artist": "MC5", "title": "Tutti-Frutti", "confidence": 0.9,
+          "boundary_confidence": 0.9, "artists": {"slug": "mc5"},
++         "artist_id": ARTIST_ID,
+          "created_at": "2026-07-02T00:00:00Z"},
+     ],
+     "track_overrides": [],
+@@ -174,6 +178,27 @@
+       all(a.confidence is None and not a.musician for a in anon_anchors),
+       str([(a.confidence, a.musician) for a in anon_anchors]))
+ ed_anchors = [a for b in ed.reading for a in (b.anchors or [])]
++# E4 / SPEC-0003. A track artist is Shazam's answer, and nothing human ever sets
++# `tracks.artist_id` — `fusion.apply_track_overrides` NULLS it the moment a moderator corrects
++# the artist, so the one case where a human HAS spoken produces no anchor. Shipping it as
++# `verified: true` told an anonymous reader the opposite. `F1` is the cost: `kohei-tanaka`
++# entered the canon permanently from one bad probe.
++#
++# The EDITOR half is what makes the ANON half falsifiable — without it this pair would pass
++# on a fixture where no artist anchor was possible at all.
++check("editor DOES get the track-artist anchor",
++      any(a.kind == "artist" and a.display == "MC5" for a in ed_anchors),
++      str([(a.kind, a.display) for a in ed_anchors]))
++check("editor sees it as UNVERIFIED - nobody confirmed Shazam",
++      all(not a.verified for a in ed_anchors if a.kind == "artist"),
++      str([(a.display, a.verified) for a in ed_anchors if a.kind == "artist"]))
++check("anon gets NO track-artist anchor",
++      not any(a.kind == "artist" for a in anon_anchors),
++      str([(a.kind, a.display) for a in anon_anchors]))
++check("no anon anchor claims verification it does not have",
++      all(a.verified for a in anon_anchors),
++      str([(a.kind, a.display, a.verified) for a in anon_anchors]))
++
+ check("the editor still sees the unconfirmed ones",
+       any(a.display == "Tuli Kupferberg" for a in ed_anchors))
+ # `verified` drives the workspace's «?» marker, so an unconfirmed mention must report False —

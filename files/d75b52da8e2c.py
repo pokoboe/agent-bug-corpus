@@ -1,0 +1,308 @@
+"""Entity-resolution repository (worker side, M2 / ADR-0016 §5) — PostgREST + the two
+trigram RPCs only. Used by the ENTITY_RESOLUTION job runner branch (service role:
+`topics` / `recording_topics` / `recording_people` have no client write policies).
+"""
+
+from supabase import Client
+
+
+class EntitiesRepository:
+    def __init__(self, client: Client) -> None:
+        self._client = client
+
+    # --- idempotency -----------------------------------------------------------
+
+    def clear_llm_links(self, recording_id: str) -> None:
+        """Remove this recording's machine-made, unconfirmed links so a re-run never
+        duplicates — human-confirmed rows survive (clear_results discipline)."""
+        for table in ("recording_topics", "recording_people"):
+            (
+                self._client.table(table)
+                .delete()
+                .eq("recording_id", recording_id)
+                .eq("source", "llm")
+                .neq("status", "confirmed")
+                .execute()
+            )
+        # Artist mentions (ADR-0036 §2): clear only PROPOSED ner rows. A rejected row
+        # stays put — its unique(recording_id, name) then blocks the ignore_duplicates
+        # re-insert, so moderator-killed junk never re-proposes on a re-run.
+        (
+            self._client.table("recording_artist_mentions")
+            .delete()
+            .eq("recording_id", recording_id)
+            .eq("source", "ner")
+            .eq("status", "proposed")
+            .execute()
+        )
+
+    # --- topics ------------------------------------------------------------------
+
+    def find_topic_by_slug(self, slug: str) -> dict | None:
+        rows = (
+            self._client.table("topics")
+            .select("id, name, slug, status, merged_into_id")
+            .eq("slug", slug)
+            .limit(1)
+            .execute()
+            .data
+        )
+        row = rows[0] if rows else None
+        # Follow a merge exactly one hop (v1: merges are rare and single-level).
+        if row and row.get("status") == "merged" and row.get("merged_into_id"):
+            return self.get_topic(row["merged_into_id"]) or row
+        return row
+
+    def get_topic(self, topic_id: str) -> dict | None:
+        rows = (
+            self._client.table("topics")
+            .select("id, name, slug, status, merged_into_id")
+            .eq("id", topic_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        return rows[0] if rows else None
+
+    def match_topics(self, name: str, limit: int = 5) -> list[dict]:
+        """Trigram candidates: [{id, name, slug, sim}] best-first (service-role RPC)."""
+        resp = self._client.rpc("match_topics", {"p_name": name, "p_limit": limit}).execute()
+        return resp.data or []
+
+    def create_topic(self, name: str, slug: str) -> dict:
+        try:
+            return (
+                self._client.table("topics")
+                .insert({"name": name, "slug": slug})
+                .execute()
+                .data[0]
+            )
+        except Exception:
+            # Lost a create race (or the slug pre-exists) -> use the winner.
+            existing = self.find_topic_by_slug(slug)
+            if existing is None:
+                raise
+            return existing
+
+    def link_topic(
+        self, recording_id: str, topic_id: str, surface_forms: list[str],
+        confidence: float | None = None,
+    ) -> None:
+        """Link an LLM-proposed topic. `status='proposed'` so the resolver's clear-pass
+        (`source='llm' AND status<>'confirmed'`) can REPLACE it on a re-run — otherwise a stale
+        extraction (e.g. an artist name mis-tagged as a topic) would be permanent. Proposed
+        topics are still public (RLS hides only `rejected`); a moderator confirm survives the
+        clear-pass. Idempotent: `ignore_duplicates` keeps any surviving confirmed row. `confidence`
+        is the canonical-match trigram sim (1.0 exact-slug, NULL freshly created) — editor-only."""
+        (
+            self._client.table("recording_topics")
+            .upsert(
+                {
+                    "recording_id": recording_id,
+                    "topic_id": topic_id,
+                    "source": "llm",
+                    "status": "proposed",
+                    "surface_forms": surface_forms,
+                    "confidence": confidence,
+                },
+                on_conflict="recording_id,topic_id",
+                ignore_duplicates=True,
+            )
+            .execute()
+        )
+
+    # --- people --------------------------------------------------------------------
+
+    def match_hosts_by_name(self, name: str, limit: int = 5) -> list[dict]:
+        """Trigram host candidates: [{id, name, sim}] best-first (service-role RPC)."""
+        resp = self._client.rpc(
+            "match_hosts_by_name", {"p_name": name, "p_limit": limit}
+        ).execute()
+        return resp.data or []
+
+    def insert_person(
+        self, recording_id: str, name: str, role: str | None, host_id: str | None,
+        confidence: float | None = None, surface_forms: list[str] | None = None,
+        is_musician: bool = False,
+    ) -> None:
+        """Proposal row — `status='proposed'` always; only a moderator confirms. `confidence` is
+        the host-match trigram sim (NULL when no canonical host proposed); `surface_forms` are the
+        name(s) as written in the transcript (anchors the inline link); `is_musician` is the
+        GLiNER zero-shot hint (Phase 4 MB-match filter). All editor-only."""
+        (
+            self._client.table("recording_people")
+            .upsert(
+                {
+                    "recording_id": recording_id,
+                    "name": name,
+                    "role": role,
+                    "host_id": host_id,
+                    "source": "llm",
+                    "status": "proposed",
+                    "confidence": confidence,
+                    "surface_forms": surface_forms or [],
+                    "is_musician": is_musician,
+                },
+                on_conflict="recording_id,name",
+                ignore_duplicates=True,
+            )
+            .execute()
+        )
+
+    # --- artist mentions (ADR-0036 §2) ----------------------------------------------
+
+    def insert_artist_mention(
+        self, recording_id: str, name: str, surface_forms: list[str],
+        artist_id: str | None, confidence: float | None = None,
+    ) -> None:
+        """Proposal row for a band NAMED IN SPEECH — `status='proposed'` always; only a
+        moderator confirms (public sees confirmed only, stricter than topics/people).
+        `artist_id` links an EXISTING canon row (trigram match) or stays NULL — speech
+        never creates canon. Idempotent: `ignore_duplicates` keeps any surviving
+        confirmed/rejected row (the clear-pass removed only proposed ones)."""
+        (
+            self._client.table("recording_artist_mentions")
+            .upsert(
+                {
+                    "recording_id": recording_id,
+                    "name": name,
+                    "surface_forms": surface_forms,
+                    "artist_id": artist_id,
+                    "source": "ner",
+                    "status": "proposed",
+                    "confidence": confidence,
+                },
+                on_conflict="recording_id,name",
+                ignore_duplicates=True,
+            )
+            .execute()
+        )
+
+    # --- music ---------------------------------------------------------------------
+
+    def get_tracks(self, recording_id: str) -> list[dict]:
+        """`album` was missing from this select while two callers read `t["album"]` — the
+        artist-as-topic filter's own comment says it exists to catch "album names of
+        unrecognized tracks", and it never saw one. Spans come along for the RC-4 person
+        gate, which has to know where the songs are."""
+        return (
+            self._client.table("tracks")
+            .select("id, artist, title, album, isrc, start_sec, end_sec, match_windows")
+            .eq("recording_id", recording_id)
+            .execute()
+            .data
+            or []
+        )
+
+    def get_recording_title(self, recording_id: str) -> str:
+        rows = (
+            self._client.table("recordings")
+            .select("title")
+            .eq("id", recording_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        return (rows[0].get("title") if rows else "") or ""
+
+    def get_transcript_spans(self, recording_id: str) -> list[dict]:
+        """Narrow read (never `select *` on transcripts — the hook blocks it and the JSON
+        columns are context bombs): just where each line sits and what it says."""
+        # PAGED. PostgREST silently truncates at `db-max-rows` (1000 on Supabase), and a
+        # long show has thousands of segments - the person gate would then see only the first
+        # ~35 minutes and drop real people on partial evidence (`sung` and `lowercase` both
+        # quantify over ALL hits). `images.py` and `resynthesize.py` already page for exactly
+        # this reason; this reader did not.
+        rows: list[dict] = []
+        page = 0
+        while True:
+            batch = (
+                self._client.table("transcripts")
+                .select("start_sec, end_sec, content")
+                .eq("recording_id", recording_id)
+                .order("start_sec")
+                .range(page * 1000, page * 1000 + 999)
+                .execute()
+                .data
+                or []
+            )
+            rows.extend(batch)
+            if len(batch) < 1000:
+                break
+            page += 1
+        return [
+            {"start": float(r["start_sec"]),
+             "end": float(r.get("end_sec") or r["start_sec"]),
+             "text": r.get("content") or ""}
+            for r in rows
+        ]
+
+    # --- artists (M3a, ADR-0019) ----------------------------------------------------
+
+    def tracks_missing_artist(self, recording_id: str) -> list[dict]:
+        return (
+            self._client.table("tracks")
+            .select("id, artist, start_sec, end_sec, match_windows")
+            .eq("recording_id", recording_id)
+            .is_("artist_id", "null")
+            .neq("artist", "null")
+            .execute()
+            .data
+            or []
+        )
+
+    def find_artist_by_slug(self, slug: str) -> dict | None:
+        rows = (
+            self._client.table("artists")
+            .select("id, name, slug, status, merged_into_id")
+            .eq("slug", slug)
+            .limit(1)
+            .execute()
+            .data
+        )
+        row = rows[0] if rows else None
+        # A moderator's rejection has to survive the next run. Returning a `rejected` row here
+        # let the artists pass re-link the phantom the F4 cleanup had just unlinked - the
+        # "dismissed suggestion comes back on every enrichment run" failure this repo already
+        # paid for once, in a different table.
+        if row and row.get("status") == "rejected":
+            return None
+        if row and row.get("status") == "merged" and row.get("merged_into_id"):
+            target = (
+                self._client.table("artists")
+                .select("id, name, slug, status, merged_into_id")
+                .eq("id", row["merged_into_id"])
+                .limit(1)
+                .execute()
+                .data
+            )
+            return target[0] if target else row
+        return row
+
+    def match_artists(self, name: str, limit: int = 5) -> list[dict]:
+        resp = self._client.rpc(
+            "match_artists", {"p_name": name, "p_limit": limit}
+        ).execute()
+        return resp.data or []
+
+    def create_artist(self, name: str, slug: str) -> dict:
+        try:
+            return (
+                self._client.table("artists")
+                .insert({"name": name, "slug": slug})
+                .execute()
+                .data[0]
+            )
+        except Exception:
+            existing = self.find_artist_by_slug(slug)  # lost a create race
+            if existing is None:
+                raise
+            return existing
+
+    def set_track_artist(self, track_id: str, artist_id: str) -> None:
+        (
+            self._client.table("tracks")
+            .update({"artist_id": artist_id})
+            .eq("id", track_id)
+            .execute()
+        )

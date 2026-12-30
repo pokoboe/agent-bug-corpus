@@ -1,0 +1,132 @@
+--- old/tooling/verify_namefix_unit.py
++++ fix/tooling/verify_namefix_unit.py
+@@ -160,4 +160,30 @@
+ ok(len(nearby_fix) == 1 and "Prefuse 73" in nearby_fix[0].text,
+    "…and once folded in, a nearby garbled mention resolves against it")
+ 
++
++# --- the replacement must not eat real words -----------------------------------------------
++# A window of prose ("Пичес и её") used to score 0.909 against "Peaches" and, being LONGER,
++# beat the bare "Пичес" — the replacement then deleted "и её" and the studio showed the editor
++# a plausible `Пичес и её → Peaches` diff to publish. A name run is capitalised THROUGHOUT.
++_swallow = propose_name_fixes(
++    [{"t": 100.0, "end": 160.0, "kind": "speech",
++      "text": "Пичес и её новый альбом. Слушаем Пичес прямо сейчас."}],
++    [{"start_sec": 120.0, "end_sec": 200.0, "artist": "Peaches", "title": "Tombstone, Baby"}],
++    [],
++)
++ok(len(_swallow) == 1 and _swallow[0].text
++   == "Peaches и её новый альбом. Слушаем Peaches прямо сейчас.",
++   "the name is corrected and the ordinary words around it survive")
++ok(all(f.original == "Пичес" for f in _swallow[0].fixes),
++   "only the name-shaped span is proposed, not a prose window")
++
++# ...and it must not fire INSIDE a longer word: `str.replace` is unanchored.
++_inside = propose_name_fixes(
++    [{"t": 100.0, "end": 160.0, "kind": "speech", "text": "Пичесленд и Пичес рядом."}],
++    [{"start_sec": 120.0, "end_sec": 200.0, "artist": "Peaches", "title": "Tombstone, Baby"}],
++    [],
++)
++ok(_inside[0].text == "Пичесленд и Peaches рядом.",
++   "word-bounded replacement leaves a longer word containing the name alone")
++
+ print(f"\nverify_namefix_unit: OK ({checks} checks)")
+--- old/worker/app/pipeline/namefix.py
++++ fix/worker/app/pipeline/namefix.py
+@@ -117,6 +117,13 @@
+             if i + n > len(words):
+                 break
+             parts = [x[0] for x in words[i:i + n]]
++            # EVERY token of a multi-word run must be capitalised — the run is a NAME, not a
++            # window of prose. Without this, "Пичес и её" scored 0.909 against "Peaches" and,
++            # being longer, beat the bare "Пичес"; the replacement then deleted the real words
++            # ("Пичес и её новый альбом" -> "Peaches новый альбом") and an editor, shown a
++            # plausible-looking `Пичес и её → Peaches` diff, published the mangled sentence.
++            if any(not w[:1].isupper() for w in parts[1:]):
++                break
+             # never let a glued one-letter preposition into the replaced span
+             while parts and parts[-1].lower() in _STOP_EDGE:
+                 parts.pop()
+@@ -127,13 +134,39 @@
+     return sorted(dict.fromkeys(out), key=len, reverse=True)
+ 
+ 
+-def _best(phrase: str, pool: list[tuple[str, str]], floor: float) -> tuple[str, float, str] | None:
+-    """Best (canonical, score, source) for `phrase` among (canonical, source) pairs."""
+-    best: tuple[str, float, str] | None = None
++def _skel_pool(pool: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
++    """Pre-reduce a (canonical, source) pool to (skeleton, canonical, source).
++
++    `similarity()` rebuilds BOTH skeletons (13 regex passes each) on every comparison, so
++    canon matching was O(candidates x canon) skeleton builds: 50 blocks against a 1000-name
++    canon did not finish in 120 s, inside a synchronous `to_thread` in ENTITY_RESOLUTION.
++    The canon side is constant per call — reduce it once."""
++    out = []
+     for canonical, source in pool:
+         if not canonical or not canonical.strip():
+             continue
+-        score = similarity(phrase, canonical)
++        sk = skeleton(canonical)
++        if len(sk) >= _MIN_SKEL:
++            out.append((sk, canonical, source))
++    return out
++
++
++def _best(phrase: str, pool: list[tuple[str, str, str]], floor: float,
++          phrase_sk: str | None = None) -> tuple[str, float, str] | None:
++    """Best (canonical, score, source) for `phrase` among pre-skeletonized pool entries."""
++    sk = skeleton(phrase) if phrase_sk is None else phrase_sk
++    if len(sk) < _MIN_SKEL:
++        return None
++    best: tuple[str, float, str] | None = None
++    n = len(sk)
++    for canonical_sk, canonical, source in pool:
++        # Exact length prefilter: SequenceMatcher.ratio() cannot exceed 2*min/(la+lb), so a pair
++        # whose lengths are too far apart can be skipped WITHOUT changing any result. This is
++        # what keeps a name-dense block off the O(candidates x canon) cliff.
++        m = len(canonical_sk)
++        if 2 * min(n, m) < floor * (n + m):
++            continue
++        score = difflib.SequenceMatcher(None, sk, canonical_sk).ratio()
+         if score >= floor and (best is None or score > best[1]):
+             best = (canonical, score, source)
+     return best
+@@ -156,7 +189,7 @@
+     `canon_names` — Latin artist names from the canon (source B).
+     Pure: no I/O, no LLM. Host speech only — lyrics are not announcements.
+     """
+-    canon_pool = [(n, "canon") for n in (canon_names or []) if n]
++    canon_pool = _skel_pool([(n, "canon") for n in (canon_names or []) if n])
+     proposals: list[BlockProposal] = []
+ 
+     for b in blocks or []:
+@@ -174,20 +207,25 @@
+             te = float(t.get("end_sec") or ts)
+             if ts - window_s <= be and bs <= te + window_s:
+                 near += [(t.get(k) or "", "track") for k in ("artist", "title", "album")]
++        near = _skel_pool(near)
+ 
+         new_text, fixes = text, []
+         for phrase in _candidates(text):
+             if phrase not in new_text:  # already replaced as part of a longer span
+                 continue
+-            hit = _best(phrase, near, min_score)
++            phrase_sk = skeleton(phrase)
++            hit = _best(phrase, near, min_score, phrase_sk)
+             if hit is None and len(phrase.split()) >= CANON_MIN_WORDS:
+-                hit = _best(phrase, canon_pool, canon_min_score)
++                hit = _best(phrase, canon_pool, canon_min_score, phrase_sk)
+             if hit is None:
+                 continue
+             canonical, score, source = hit
+-            if skeleton(phrase) == skeleton(canonical) and phrase == canonical:
++            if phrase_sk == skeleton(canonical) and phrase == canonical:
+                 continue  # already canonical
+-            new_text = new_text.replace(phrase, canonical)
++            # Word-bounded: a bare `str.replace` also rewrote the name INSIDE a longer word
++            # ("Пичесленд" -> "Peachesленд").
++            new_text = re.sub(rf"(?<!\w){re.escape(phrase)}(?!\w)",
++                              lambda _m, v=canonical: v, new_text)
+             fixes.append(NameFix(phrase, canonical, round(score, 3), source))
+ 
+         if fixes:

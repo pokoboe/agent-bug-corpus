@@ -1,0 +1,102 @@
+--- old/tooling/verify_namefix_unit.py
++++ fix/tooling/verify_namefix_unit.py
+@@ -243,6 +243,49 @@
+ got_canon = propose_name_fixes(CANON_BLK, [], ["Аквариум Живой"])
+ ok(not got_canon, f"A2: an inflection from the CANON pool is refused too — {got_canon}")
+ 
++# 2e-2h. Four more live cases from the first --write run on N175 (2026-09-10). Every one of
++# them was written into the moderator queue and would have been one click from the archive.
++def HOST(t):
++    return [{"t": 0.0, "end": 30.0, "kind": "speech",
++             "segment_type": "host_speech", "text": t}]
++TT = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Towa Tei & UA",
++       "title": "Last Century Modern", "album": "Sound Museum"}]
++got_tt = propose_name_fixes(HOST("Японец по имени Тобо Тэй, кстати говоря"), TT)
++ok(not got_tt, f"A2: a person is not the duo he recorded with (ADR-0016 §5) — {got_tt}")
++
++SN = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "The Blue Hawaiians",
++       "title": "Savage Night", "album": "Savage Night"}]
++got_sn = propose_name_fixes(HOST("Альбом Savage Night, прекрасная запись"), SN)
++ok(not any("Альбом" not in p.text for p in got_sn),
++   f"A2: a replacement never deletes «Альбом» from the sentence — {got_sn}")
++
++SC = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Scarnella",
++       "title": "The Most Useless Thing", "album": "Scarnella"}]
++got_sc = propose_name_fixes(HOST("Скандальный этот проект, конечно"), SC)
++ok(not got_sc, f"A2: a Russian ADJECTIVE is a description, not a name — {got_sc}")
++
++NA = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Wafir",
++       "title": "Lluvia", "album": "Nilo Azul"}]
++got_na = propose_name_fixes(HOST("Играет Нилса Клайна гитара"), NA)
++ok(not got_na, f"A2: a one-word name does not become a two-word album at 0.83 — {got_na}")
++
++# ...and the cross-width floor has to sit BETWEEN the wrong one and the right one: «Элвиса»
++# -> "El Vez" is the same 1-word-to-2 shape as «Нилса» -> "Nilo Azul" and scores 0.91, so a
++# floor set any higher than that throws away a correct recovery.
++EV = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "El Vez",
++       "title": "Never Been to Spain", "album": "Graciasland"}]
++got_ev = propose_name_fixes(HOST("Пластинка Элвиса, отличная вещь"), EV)
++ok(got_ev and "El Vez" in got_ev[0].text,
++   f"A2: a 1-to-2 match at 0.91 survives the cross-width floor — {got_ev}")
++
++# ...while the like-for-like matches BELOW the base floor survive: raising MIN_SCORE instead
++# would have cost three correct proposals to remove two wrong ones.
++CR = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Cheikha Rimitti",
++       "title": "Nouar", "album": "Sidi Mansour"}]
++got_cr = propose_name_fixes(HOST("Пела Шейка Ремити, великая женщина"), CR)
++ok(got_cr and "Cheikha Rimitti" in got_cr[0].text,
++   f"A2: a 2-to-2 match at 0.80 is still recovered — {got_cr}")
++
+ # 3. and the wins must survive both gates — a foreign act, everything Latin.
+ win = [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
+         "text": "Играл Пьер Бастиен, прекрасная запись"}]
+--- old/worker/app/pipeline/namefix.py
++++ fix/worker/app/pipeline/namefix.py
+@@ -117,6 +117,35 @@
+             break
+         common += 1
+     return common >= 3 and common >= max(len(a), len(b)) - 2
++
++
++# Russian ADJECTIVE endings. A one-word candidate carrying one is a description, not a name:
++# «Скандальный» matched "Scarnella" at 0.82 and would have put a band's name where the host
++# used an ordinary adjective. Measured against all 40 live proposals, no correct one ends this
++# way — «Ворм», «Молоко», «Вафир», «Кусто», «Карла», «Лувиас» and the rest are all safe.
++_ADJ_TAILS = ("ый", "ий", "ой", "ая", "яя", "ое", "ее", "ые", "ие", "ым", "им", "ого", "его")
++
++# A candidate and its canonical with DIFFERENT word counts is a weaker claim than a
++# like-for-like one, so it needs more than the base floor. Measured: «Нилса» -> "Nilo Azul"
++# (1 word -> 2) scored 0.83 and is wrong; «Элвиса» -> "El Vez" (also 1 -> 2) scored 0.91 and is
++# right; every 2->2 pair below the base floor («Шейка Ремити» 0.80, «Мюзик Параллойдер» 0.81)
++# is right. Raising MIN_SCORE itself would have cost 3 correct proposals to remove 2 wrong.
++CROSS_WIDTH_MIN_SCORE = 0.85
++# Two further gates were written for the live failures and then REMOVED: this floor already
++# refuses both, and an unreachable guard is worse than none (this repo shipped two such in the
++# same week).
++#   * the collaboration collapse («Тобо Тэй» -> "Towa Tei & UA", the ADR-0016 §5 rule D4
++#     applies) scores 0.83 across 2 words vs 4 — the floor takes it. Worse, the act count it
++#     used is English-only, so «Това Тэй и Юа» -> "Towa Tei & UA" (1.00, 4 words vs 4) would
++#     have been REFUSED although it is right: the Russian «и» is not a separator there.
++#   * a leading ordinary word («Альбом Savage Night» -> "Savage Night") cannot reach the floor
++#     either — a lead word dilutes the score: «Альбом Scarnella» vs "Scarnella" is 0.76,
++#     «Песня Moloko» vs "Moloko" is 0.71. The width mismatch is the same signal, measured.
++
++
++def _adjectival(phrase: str) -> bool:
++    w = (phrase or "").strip().casefold()
++    return " " not in w and any(w.endswith(t) for t in _ADJ_TAILS)
+ 
+ 
+ def _inflection_match(phrase: str, canonical: str) -> bool:
+@@ -282,6 +311,11 @@
+             # So the test is the shape of the difference, not the script.
+             if _inflection_match(phrase, canonical):
+                 continue
++            if _adjectival(phrase):
++                continue
++            if (len(phrase.split()) != len(canonical.split())
++                    and score < CROSS_WIDTH_MIN_SCORE and source == "track"):
++                continue
+             # Word-bounded: a bare `str.replace` also rewrote the name INSIDE a longer word
+             # ("Пичесленд" -> "Peachesленд").
+             new_text = re.sub(rf"(?<!\w){re.escape(phrase)}(?!\w)",

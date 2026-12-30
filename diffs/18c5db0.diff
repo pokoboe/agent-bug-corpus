@@ -1,0 +1,117 @@
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -677,8 +677,10 @@
+     occ = {normalize_key(IREN): [1, 2], normalize_key(IREN_E): [1],
+            normalize_key(IREN_RUNON): [1], normalize_key(RIC_FULL): [1, 2],
+            normalize_key(RIC): [1], normalize_key(LEMBO): [1]}
++    # The tracklist is the authority that separates a run-on from a truncation.
++    AUTH = ["Irén Lovász & Teagrass", "Ricardo Lemvo"]
+     kept, folded = canonicalize_people(
+-        rows, host_of={AGA: HOST, AK: HOST}, occurrences=occ)
++        rows, host_of={AGA: HOST, AK: HOST}, occurrences=occ, authority=AUTH)
+     names = [p.name for p in kept]
+     reasons = {a: r for a, _b, r in folded}
+ 
+@@ -697,6 +699,20 @@
+           str(host_row.surface_forms))
+     check("E3 a truncated first name folds into the full one",
+           RIC not in names and RIC_FULL in names, str(names))
++
++    # The SAME relation, the opposite direction, and counts point the wrong way: the host
++    # drops the surname once the act is introduced, so «Рикардо» is said MORE than «Рикардо
++    # Лембо». Measured live on N176, where the count rule handed the archive the bare first
++    # name. Only the tracklist separates a truncation from a run-on.
++    occ2 = {normalize_key(RIC): [1, 2, 3], normalize_key(RIC_FULL): [1]}
++    kept4, _ = canonicalize_people([pc(RIC), pc(RIC_FULL)], occurrences=occ2, authority=AUTH)
++    check("E3 the tracklist beats the counts on a truncation",
++          [p.name for p in kept4] == [RIC_FULL], str([p.name for p in kept4]))
++
++    # With nothing vouching for either form, neither is chosen.
++    kept5, folded5 = canonicalize_people([pc(RIC), pc(RIC_FULL)], occurrences=occ2)
++    check("E3 an unvouched prefix pair is left for a moderator",
++          len(kept5) == 2 and not folded5, str([p.name for p in kept5]))
+     check("E3 a BARE SURNAME is left alone - folding on any shared token merges two people",
+           LEMBO in names, str(names))
+     check("E3 an unrelated person is untouched", BRIL in names, str(names))
+--- old/worker/app/pipeline/entities.py
++++ fix/worker/app/pipeline/entities.py
+@@ -442,7 +442,14 @@
+     return None
+ 
+ 
+-def canonicalize_people(people, *, host_of=None, occurrences=None):
++def _authority_fit(name: str, authority) -> float:
++    """How well an observed spelling matches something the tracklist or canon vouches for."""
++    from app.pipeline.namefix import similarity
++
++    return max((similarity(name, a) for a in (authority or ()) if a), default=0.0)
++
++
++def canonicalize_people(people, *, host_of=None, occurrences=None, authority=()):
+     """Collapse spelling variants of ONE person, and store a host under his canonical name.
+ 
+     Two rules, both needing an authority or a count — never a guess:
+@@ -454,8 +461,11 @@
+       «А.К. Троицкий» and «Ага Троицкой» as two people, and «Ага Троицкой» is not a string
+       variant of anything — only the canon knows it is him. This is `E1`'s `mention_display`
+       applied one axis over.
+-    * **variant** — the rest cluster by inflection, token-prefix or phonetic spelling, and the
+-      variant SAID MOST OFTEN names the cluster. Occurrence counts come from the transcript
++    * **variant** — the rest cluster by inflection, token-prefix or phonetic spelling. Where
++      one name CONTAINS another, `authority` (this recording's track artists and titles)
++      chooses between them, because the same relation covers a truncation and a run-on and
++      neither length nor counts separates those. Otherwise the variant SAID MOST OFTEN names
++      the cluster. Occurrence counts come from the transcript
+       (`person_occurrences`), so the winner is the form the host actually used, not the
+       longest string or whichever row happened to be first.
+ 
+@@ -482,12 +492,34 @@
+ 
+     out: list = []
+     for p in staged:
+-        twin = next((q for q in out if _variant_of(p.name, q.name)), None)
++        rel = None
++        twin = None
++        for q in out:
++            rel = _variant_of(p.name, q.name)
++            if rel:
++                twin = q
++                break
+         if twin is None:
+             out.append(p)
+             continue
+-        # The form the host said MORE is the one the archive shows.
+-        keep, drop = (p, twin) if _said(p) > _said(twin) else (twin, p)
++        if rel == "prefix":
++            # One relation, two OPPOSITE cases, and neither length nor counts tells them apart:
++            #   truncation — «Рикардо» ⊂ «Рикардо Лембо», the LONGER carries the identity;
++            #   run-on     — «Ирен Ловач» ⊂ «Ирен Ловач-венгерка», the SHORTER does.
++            # Counts pick the wrong one for truncations (the host drops the surname once the
++            # act is introduced, so the short form is said more — measured live on N176), and
++            # length picks the wrong one for run-ons. So neither decides: the TRACKLIST does.
++            # It holds «Ricardo Lemvo» and «Irén Lovász & Teagrass», and each names the right
++            # variant. No new string is introduced — an authority only chooses between forms
++            # the host actually said.
++            best = max((_authority_fit(x.name, authority), i, x) for i, x in ((0, p), (1, twin)))
++            if best[0] <= 0.0:
++                out.append(p)  # nothing vouches for either; a moderator decides
++                continue
++            keep = best[2]
++            drop = twin if keep is p else p
++        else:
++            keep, drop = (p, twin) if _said(p) > _said(twin) else (twin, p)
+         forms = list(dict.fromkeys(
+             [*(keep.surface_forms or [keep.name]), *(drop.surface_forms or [drop.name])]))
+         merged = keep.model_copy(update={"surface_forms": forms})
+--- old/worker/app/pipeline/runner.py
++++ fix/worker/app/pipeline/runner.py
+@@ -607,6 +607,9 @@
+                 if m and float(m[0].get("sim") or 0) >= s.entity_person_sim_threshold
+             },
+             occurrences=person_occ,
++            # This recording's own tracklist: the only thing that can say whether «Рикардо»
++            # or «Рикардо Лембо» is the person.
++            authority=[v for t in tracks_now for v in (t.get("artist"), t.get("title")) if v],
+         )
+         counts["people_folded"] = len(folded)
+ 

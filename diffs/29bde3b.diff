@@ -1,0 +1,97 @@
+--- old/tooling/verify_reading_unit.py
++++ fix/tooling/verify_reading_unit.py
+@@ -244,15 +244,50 @@
+     assert speech(blocks2)[0]["segment_type"] == "host_speech", "LLM error must not flip"
+ 
+ 
++def test_set_reading_strips_conf() -> None:
++    """Regression (arch review 2026-07-02): the pipeline-internal `conf` key (the P2-C
++    reclassifier input) must NOT reach `recordings.reading` — and the caller's dicts
++    must KEEP it, because the raw persist runs before the reclassifier consumes it."""
++    from app.repositories.results_repo import ResultsRepository
++
++    captured: dict = {}
++
++    class FakeQ:
++        def update(self, payload):
++            captured.update(payload)
++            return self
++
++        def eq(self, *_a):
++            return self
++
++        def execute(self):
++            return None
++
++    class FakeClient:
++        def table(self, *_a):
++            return FakeQ()
++
++    blocks = [
++        {"t": 0.0, "end": 5.0, "kind": "speech", "text": "hi", "conf": 0.42},
++        {"t": 5.0, "end": 9.0, "kind": "music", "track_id": "x"},
++    ]
++    ResultsRepository(FakeClient()).set_reading("rid", blocks)
++    assert all("conf" not in b for b in captured["reading"]), captured["reading"]
++    assert captured["reading"][0]["text"] == "hi"
++    assert blocks[0]["conf"] == 0.42, "caller's blocks must keep conf for the reclassifier"
++
++
+ def main() -> None:
+     test_build()
+     test_fold_fragments()
+     test_split_markers()
+     test_tracks()
+     test_refine_prompt_caps()
++    test_set_reading_strips_conf()
+     asyncio.run(test_refine())
+     asyncio.run(test_lyric_reclassify())
+-    print("OK  reading unit (blocks · markers · refine · caps-scope · lyric-reclassify · tracks)")
++    print("OK  reading unit (blocks · markers · refine · caps-scope · lyric-reclassify"
++          " · tracks · persist-strip)")
+ 
+ 
+ if __name__ == "__main__":
+--- old/worker/app/pipeline/reading.py
++++ fix/worker/app/pipeline/reading.py
+@@ -154,7 +154,8 @@
+         if cur and cur["text"].strip():
+             # `conf` = mean ASR confidence of this block's segments (None when unknown). Used by
+             # the LLM lyrics-reclassifier (ADR-0033 P2-C: low confidence flags sung vocals that
+-            # carry no recognized track) and popped before persist — not part of ReadingBlock.
++            # carry no recognized track); pipeline-internal — ResultsRepository.set_reading
++            # strips it at persist time (not part of ReadingBlock).
+             conf = (cur["conf_sum"] / cur["conf_n"]) if cur["conf_n"] else None
+             blocks.append({
+                 "t": round(cur["t"], 2), "end": round(cur["end"], 2),
+--- old/worker/app/pipeline/stages/asr.py
++++ fix/worker/app/pipeline/stages/asr.py
+@@ -274,6 +274,10 @@
+     requires_gpu = True
+ 
+     async def run(self, stage_input: StageInput) -> StageOutput:
++        # Purity note (ADR-0034): this stage additionally reads GPU telemetry via
++        # nvidia-smi (VRAM gate at model load, RTF degradation watchdog). That is a
++        # DOCUMENTED exception to stage purity — OS state only, best-effort, never
++        # gates behavior, no DB/Storage access. Everything else stays pure.
+         audio = stage_input.audio_samples
+         if audio is None:
+             audio = stage_input.audio_path
+--- old/worker/app/repositories/results_repo.py
++++ fix/worker/app/repositories/results_repo.py
+@@ -63,10 +63,13 @@
+     def set_reading(self, recording_id: str, blocks: list[dict]) -> None:
+         """Persist the timecoded reading blocks (the product page; ADR-0021). Written
+         raw by finalize (so the timecoded view survives an LLM outage), then again with
+-        cleaned text by synthesis."""
++        cleaned text by synthesis. Strips pipeline-internal keys (`conf`, the P2-C
++        reclassifier input) on a COPY — the raw persist happens BEFORE the reclassifier
++        consumes `conf`, so the caller's dicts must keep it."""
++        clean = [{k: v for k, v in b.items() if k != "conf"} for b in blocks]
+         (
+             self._client.table("recordings")
+-            .update({"reading": blocks, "updated_at": _now()})
++            .update({"reading": clean, "updated_at": _now()})
+             .eq("id", recording_id)
+             .execute()
+         )

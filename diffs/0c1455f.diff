@@ -1,0 +1,50 @@
+--- old/tooling/verify_hallucinations_unit.py
++++ fix/tooling/verify_hallucinations_unit.py
+@@ -129,4 +129,14 @@
+    == "Субтитры сделал DimaTorzok",
+    "never empties a block — a whole-segment artifact is the filter's job, not the stripper's")
+ 
++
++# --- decoder loops (REC-0f9d2aa6: a Spanish tango show) ------------------------------------
++# Over music Whisper emitted "¡X! ¡X! ¡X! ¡X! ¡X! ¡X!" at confidence 0.72 — the subtitle-credit
++# family in another shape: confident output about nothing. The rule is deliberately narrow.
++for _loop in ["¡X! ¡X! ¡X! ¡X! ¡X! ¡X!", "¡X! ¡X!", "x x x", "А а а"]:
++    ok(is_hallucination(_loop), f"decoder loop dropped: {_loop[:30]}")
++for _real in ["¡X!", "No, no, no", "Нет, нет", "Я я согласен с этим", "a b c",
++              "Pasa el bombón mordiendo el duende"]:
++    ok(not is_hallucination(_real), f"NOT a loop, kept: {_real[:30]}")
++
+ print(f"\nverify_hallucinations_unit: OK ({checks} checks)")
+--- old/worker/app/pipeline/hallucinations.py
++++ fix/worker/app/pipeline/hallucinations.py
+@@ -81,13 +81,28 @@
+ _STRIP = re.compile(r"[^\w\s]|_", re.UNICODE)
+ 
+ 
++def _is_degenerate_loop(norm: str) -> bool:
++    """The SAME single character repeated, and nothing else — a confident decoder loop.
++
++    REC-0f9d2aa6 (a Spanish tango show): over music Whisper emitted "¡X! ¡X! ¡X! ¡X! ¡X! ¡X!"
++    at confidence 0.72, the same family as the subtitle credits — a loop on nothing. Kept as
++    code rather than a pattern for two reasons: it needs a BACKREFERENCE (the token must be
++    the same one), and inside `_RE`'s joined alternation a `` would address the combined
++    regex's group numbering, which any later pattern could silently shift.
++
++    Deliberately narrow — single characters only. A repeated 2+ character token stays, because
++    "no, no, no" and «нет, нет» are real speech."""
++    toks = norm.split()
++    return len(toks) >= 2 and len(toks[0]) == 1 and all(t == toks[0] for t in toks)
++
++
+ def is_hallucination(text: str) -> bool:
+-    """True when the segment is NOTHING BUT a known Whisper boilerplate credit."""
++    """True when the segment is NOTHING BUT known Whisper boilerplate, or a decoder loop."""
+     norm = _STRIP.sub(" ", (text or "").lower())
+     norm = re.sub(r"\s+", " ", norm).strip()
+     if not norm:
+         return False
+-    return bool(_RE.fullmatch(norm))
++    return bool(_RE.fullmatch(norm)) or _is_degenerate_loop(norm)
+ 
+ 
+ def _normalize(text: str) -> str:

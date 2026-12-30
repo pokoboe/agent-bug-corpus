@@ -1,0 +1,259 @@
+"""Offline unit check for the reading view (ADR-0021): block building + marker round-trip.
+
+Worker-only imports (no backend, no LLM, no .env). Run with the worker venv:
+  $env:PYTHONPATH='worker;.'; worker/venv/Scripts/python tooling/verify_reading_unit.py
+"""
+
+import asyncio
+from types import SimpleNamespace
+
+import app.pipeline.synthesis as syn
+from app.pipeline.reading import (
+    _FRAGMENT_MAX_DUR,
+    build_reading_blocks,
+    chunk_speech_texts,
+    refine_blocks,
+)
+from app.pipeline.synthesis import split_markers
+from app.pipeline.tracks import assign_region_tracks, build_tracks
+
+S = SimpleNamespace(
+    reading_block_gap_s=12.0, reading_block_max_words=220, reading_suppress_frac=0.6,
+    synth_chunk_words=1800, synth_stitch_words=120, synth_refine_min_overlap=0.4,
+    reading_lyric_suspect_conf=0.6, reading_lyric_suspect_min_words=8,
+)
+
+
+def seg(start, end, text):
+    return {"start": start, "end": end, "text": text}
+
+
+def seg2(start, end, text, conf):
+    return {"start": start, "end": end, "text": text, "confidence": conf}
+
+
+def speech(blocks):
+    return [b for b in blocks if b["kind"] == "speech"]
+
+
+def test_build() -> None:
+    # speaker change -> split into two blocks
+    b = build_reading_blocks([seg(0, 2, "a"), seg(2, 4, "b"), seg(4, 6, "c")], [1, 1, 2], [], S)
+    sp = speech(b)
+    assert [x["speaker"] for x in sp] == [1, 2], sp
+    assert [x["text"] for x in sp] == ["a b", "c"], sp
+
+    # single speaker -> labels suppressed, one block
+    b = build_reading_blocks([seg(0, 2, "a"), seg(2, 4, "b")], [1, 1], [], S)
+    assert len(speech(b)) == 1 and speech(b)[0]["speaker"] is None
+
+    # silence gap > reading_block_gap_s -> split
+    b = build_reading_blocks([seg(0, 2, "a"), seg(20, 22, "b")], [1, 1], [], S)
+    assert len(speech(b)) == 2, b
+
+    # word cap -> navigation split
+    s2 = SimpleNamespace(reading_block_gap_s=12.0, reading_block_max_words=2,
+                         reading_suppress_frac=0.6,
+                         synth_chunk_words=1800, synth_stitch_words=120)
+    b = build_reading_blocks([seg(0, 1, "one two"), seg(1, 2, "three four")], [1, 1], [], s2)
+    assert len(speech(b)) == 2, b
+
+    # music interleave (ADR-0025 + ADR-0024 amend): WHO speaks decides. A NON-host voice inside
+    # a track (the singer) is TAGGED sung_lyrics; the HOST stays host_speech even mid-track
+    # (naming the track) — never hidden. Non-destructive: every block is kept + ordered.
+    tracks = [{"start_sec": 10, "end_sec": 50, "track_id": "T1", "artist": "Iggy", "title": "Lust"}]
+    b = build_reading_blocks(
+        [seg(0, 5, "a"), seg(20, 25, "lyrics inside"), seg(30, 35, "host mid-track"), seg(60, 65, "b")],
+        [1, 2, 1, 1], tracks, S,  # speaker 1 = the host (dominant); speaker 2 = the singer
+    )
+    kinds = [(x["kind"], round(x["t"])) for x in b]
+    assert kinds == [("speech", 0), ("music", 10), ("speech", 20), ("speech", 30), ("speech", 60)], kinds
+    types = {round(x["t"]): x.get("segment_type") for x in b if x["kind"] == "speech"}
+    # 20 = singer inside the song -> sung_lyrics; 30 = host inside the song -> host_speech (kept!)
+    assert types == {0: "host_speech", 20: "sung_lyrics", 30: "host_speech", 60: "host_speech"}, types
+    music = [x for x in b if x["kind"] == "music"][0]
+    assert music["artist"] == "Iggy" and music["track_id"] == "T1"
+
+    # empty speech (pure music) / no music
+    assert speech(build_reading_blocks([], [], tracks, S)) == []
+    assert [x["kind"] for x in build_reading_blocks([], [], tracks, S)] == ["music"]
+    assert all(x["kind"] == "speech" for x in build_reading_blocks([seg(0, 1, "x")], [1], [], S))
+
+
+def test_fold_fragments() -> None:
+    # 3b-i: a 1-word ~0-duration fragment stranded just before a track is folded FORWARD into
+    # the post-track block (no 0-duration orphan); crosses_music also flushes when a track
+    # starts exactly at the previous block's end (60 == intro end).
+    tracks = [{"start_sec": 60, "end_sec": 120, "track_id": "T", "artist": "A", "title": "B"}]
+    b = build_reading_blocks(
+        [seg(50, 58, "intro words here long enough to keep"), seg(60.0, 60.0, "И"),
+         seg(120, 128, "запись лидера continuation block")],
+        [1, 1, 1], tracks, S,
+    )
+    sp = speech(b)
+    # no degenerate orphan: every speech block is long enough OR multi-word
+    assert all((x["end"] - x["t"]) > _FRAGMENT_MAX_DUR or len(x["text"].split()) > 1 for x in sp), sp
+    assert any(x["text"].startswith("И запись лидера") for x in sp), sp   # fragment folded forward
+    assert any(x["text"].startswith("intro words") for x in sp), sp       # pre-track block intact
+
+
+def test_split_markers() -> None:
+    assert split_markers("[[0]] hello [[1]] world") == {0: "hello", 1: "world"}
+    assert split_markers("preamble [[3]] only this") == {3: "only this"}
+    assert split_markers("no markers here") == {}
+
+
+class FakeLLM:
+    """Realistic refine stub: parses the `[[N]] body` prompt and echoes each block's OWN
+    body back, lightly 'cleaned' (trailing ' .'). `drop` omits one marker. `mode='shift'`
+    rotates bodies so each surviving marker carries the NEXT block's body — the exact
+    small-model failure NEW-3 guards against (valid marker, wrong body)."""
+
+    def __init__(self, mode="clean", drop=None):
+        self.mode = mode
+        self.drop = drop
+
+    async def generate(self, prompt, system=None):
+        if self.mode == "boom":  # LLM hiccup — reclassify must keep the heuristic tag (safe default)
+            raise RuntimeError("llm down")
+        pairs = sorted(split_markers(prompt).items())
+        idxs = [i for i, _ in pairs]
+        bodies = [b for _, b in pairs]
+        if self.mode == "shift":  # each surviving marker carries the NEXT block's body
+            bodies = bodies[1:] + bodies[:1]
+            return "\n\n".join(f"[[{i}]] {b}" for i, b in zip(idxs, bodies))
+        if self.mode == "append":  # each marker ABSORBS the next block's body (merge)
+            merged = [f"{b} {bodies[(k + 1) % len(bodies)]}" for k, b in enumerate(bodies)]
+            return "\n\n".join(f"[[{i}]] {m}" for i, m in zip(idxs, merged))
+        return "\n\n".join(f"[[{i}]] {b} ." for i, b in pairs if i != self.drop)
+
+
+async def test_refine() -> None:
+    # distinct content words per block (>=4 chars) so the overlap guard can tell them apart;
+    # silence gaps force three separate speech blocks.
+    segs = [seg(0, 2, "alpha bravo charlie"), seg(20, 22, "delta echo foxtrot"),
+            seg(40, 42, "golf hotel india")]
+    spk = [1, 1, 1]
+    blocks = build_reading_blocks(segs, spk, [], S)
+    idxs = [i for i, b in enumerate(blocks) if b["kind"] == "speech"]
+    raws = {i: blocks[i]["text"] for i in idxs}
+    assert len(idxs) == 3, blocks
+
+    # faithful clean (body preserved) -> applied
+    syn.get_llm = lambda: FakeLLM()  # patch the module-level factory
+    out, article = await refine_blocks(build_reading_blocks(segs, spk, [], S), S, "en")
+    assert [out[i]["text"] for i in idxs] == [raws[i] + " ." for i in idxs], out
+    assert article == "\n\n".join(raws[i] + " ." for i in idxs)
+
+    # dropped marker -> that block keeps its raw text, others cleaned
+    drop = idxs[1]
+    syn.get_llm = lambda: FakeLLM(drop=drop)
+    out2, _ = await refine_blocks(build_reading_blocks(segs, spk, [], S), S, "en")
+    assert out2[drop]["text"] == raws[drop], out2[drop]
+    assert out2[idxs[0]]["text"] == raws[idxs[0]] + " ."
+
+    # NEW-3 (failure mode A — shift): bodies rotated under VALID markers -> guard reverts every
+    # block to its own raw text (no cross-block bleed / duplicated blocks).
+    syn.get_llm = lambda: FakeLLM(mode="shift")
+    out3, _ = await refine_blocks(build_reading_blocks(segs, spk, [], S), S, "en")
+    assert [out3[i]["text"] for i in idxs] == [raws[i] for i in idxs], out3
+
+    # NEW-3 (failure mode B — append/merge): a marker absorbs a neighbour's body (block balloons)
+    # -> growth guard reverts to raw, so the neighbour isn't duplicated across two blocks.
+    syn.get_llm = lambda: FakeLLM(mode="append")
+    out4, _ = await refine_blocks(build_reading_blocks(segs, spk, [], S), S, "en")
+    assert [out4[i]["text"] for i in idxs] == [raws[i] for i in idxs], out4
+
+    # chunk_speech_texts groups under the word cap
+    assert chunk_speech_texts(out, S.synth_chunk_words) == ["\n\n".join(out[i]["text"] for i in idxs)]
+
+
+def _run(s, e, title, artist):
+    return {"start_sec": s, "end_sec": e, "title": title, "artist": artist,
+            "album": None, "isrc": None, "raw": None}
+
+
+def test_tracks() -> None:
+    # one recognized run tiles its whole music region (real span, not the matched window)
+    out = assign_region_tracks([_run(330, 410, "Harmony", "Buzzcocks")],
+                               [{"start": 325, "end": 505}], 30)
+    assert len(out) == 1 and out[0]["start_sec"] == 325 and out[0]["end_sec"] == 505, out
+
+    # two runs in one region split at the midpoint of their matched windows
+    out = assign_region_tracks([_run(330, 410, "A", "AA"), _run(460, 500, "B", "BB")],
+                               [{"start": 325, "end": 505}], 30)
+    assert [round(o["start_sec"]) for o in out] == [325, 435], out
+    assert [round(o["end_sec"]) for o in out] == [435, 505], out
+
+    # music region with no match (>= min) -> an unrecognized placeholder; short one skipped
+    unrec = assign_region_tracks([], [{"start": 600, "end": 700}], 30)
+    assert len(unrec) == 1 and unrec[0]["title"] is None and unrec[0]["artist"] is None
+    assert assign_region_tracks([], [{"start": 600, "end": 615}], 30) == []
+
+    # build_tracks: window matches -> dedup -> tiled to the region; no-structure fallback
+    s = SimpleNamespace(music_min_block_s=15.0, music_min_track_s=30.0)
+    matches = [
+        {"start": 330, "end": 342, "title": "Harmony", "artist": "Buzzcocks",
+         "album": None, "isrc": None, "raw": None},
+        {"start": 390, "end": 402, "title": "Harmony", "artist": "Buzzcocks",
+         "album": None, "isrc": None, "raw": None},
+    ]
+    out = build_tracks(matches, [{"start": 325, "end": 505, "kind": "music"}], None, 16000, s)
+    assert len(out) == 1 and out[0]["artist"] == "Buzzcocks", out
+    assert out[0]["start_sec"] == 325 and out[0]["end_sec"] == 505, out
+    assert build_tracks([], None, None, 16000, s) == []
+
+
+def test_refine_prompt_caps() -> None:
+    # P2-A (ADR-0033): the refine prompt must SCOPE capitalization to sentence-start + proper
+    # nouns — an unscoped "add capitalization" over-capitalized ordinary mid-sentence words
+    # ("…что Тут мы…", "…песен Лаурида Которая"). Guard both languages against a revert.
+    ru = syn._RU.refine_system
+    en = syn._EN.refine_system
+    assert "ТОЛЬКО в начале предложения" in ru and "именах" in ru, "RU caps rule not scoped"
+    assert "со строчной" in ru, "RU should tell the model to lowercase mid-sentence words"
+    assert "ONLY the first word of a sentence" in en and "proper nouns" in en, "EN caps not scoped"
+    assert "mid-sentence" in en, "EN should forbid mid-sentence caps"
+
+
+async def test_lyric_reclassify() -> None:
+    # P2-C (ADR-0033): a vocal song with NO recognized track is tagged host_speech by the
+    # geometry heuristic (no track to overlap). The LLM pass-2 catches it via LOW ASR confidence.
+    segs = [
+        seg2(0, 8, "we love mud we love filth we love mud we want to eat we are the fugs", 0.45),
+        seg2(40, 50, "and now a word about the upcoming concert next weekend here in moscow", 0.93),
+        seg2(80, 84, "hello there", 0.40),  # low conf but too short -> not a candidate
+    ]
+    spk = [2, 1, 1]
+    blocks = build_reading_blocks(segs, spk, [], S)  # no tracks -> all host_speech heuristically
+    assert all(b["segment_type"] == "host_speech" for b in speech(blocks)), blocks
+    assert speech(blocks)[0].get("conf") == 0.45, speech(blocks)[0]  # per-block mean ASR conf
+
+    syn.get_llm = lambda: FakeLLM()  # clean mode echoes every marker -> picks every candidate
+    changed = await syn.reclassify_lyric_blocks(blocks, syn.prompts_for("en"), S)
+    types = {round(b["t"]): b["segment_type"] for b in speech(blocks)}
+    assert types[0] == "sung_lyrics", types     # low-conf, long -> flipped to lyrics
+    assert types[40] == "host_speech", types    # high-conf host announcement -> NOT a candidate
+    assert types[80] == "host_speech", types    # too short -> not a candidate
+    assert changed == 1, changed
+
+    # SAFE DEFAULT: an LLM error must leave the suspect as host_speech (never silently hide it).
+    blocks2 = build_reading_blocks(segs, spk, [], S)
+    syn.get_llm = lambda: FakeLLM(mode="boom")
+    await syn.reclassify_lyric_blocks(blocks2, syn.prompts_for("en"), S)
+    assert speech(blocks2)[0]["segment_type"] == "host_speech", "LLM error must not flip"
+
+
+def main() -> None:
+    test_build()
+    test_fold_fragments()
+    test_split_markers()
+    test_tracks()
+    test_refine_prompt_caps()
+    asyncio.run(test_refine())
+    asyncio.run(test_lyric_reclassify())
+    print("OK  reading unit (blocks · markers · refine · caps-scope · lyric-reclassify · tracks)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,381 @@
+"""Audio structure analysis — the spine of the segment-first pipeline (ADR-0014).
+
+Classifies the timeline into `speech | music | silence` segments so the runner can route
+each region to the right specialist (ASR on speech only, Shazam per music block, nothing
+on silence). Lightweight + dependency-free: numpy spectral features, NO torch (ADR-0011).
+
+The speech/music discriminator rests on three classic, robust features (Scheirer & Slaney
+'97 lineage):
+  * 4 Hz envelope modulation — speech energy modulates strongly at the ~4 Hz syllabic
+    rate; music does not. This is the primary discriminator.
+  * low-energy-frame ratio (LER) — speech has many short pauses (gappy energy); music is
+    more continuous.
+  * ZCR variance — speech alternates voiced/unvoiced (high variance); music is steadier.
+
+Output: list[{start, end, kind}] in seconds, smoothed and merged, min-duration enforced.
+"""
+
+import re
+
+import numpy as np
+
+from app.pipeline.types import MusicRegion, require
+
+_SR = 16000
+
+# --- DJ-cue lexicon (ADR-0024): host intros/outros are full of these; lyrics are not. ---
+# Strong cues (2 pts) are unambiguous host phrases; weak cues (1 pt) need a second hit.
+# Multilingual + language-free: en and ru cues don't collide with each other's lyrics, so we
+# always score against the union. A talk island needs >= music_talk_cue_min points total.
+_DJ_CUES_STRONG = [
+    r"that was", r"you(?:'?re| are) listening", r"you just heard", r"you heard",
+    r"my name is", r"coming up", r"here'?s (?:a|the|some|another|the next)",
+    r"from the (?:album|lp|new|latest)", r"off the (?:album|lp)", r"the album is called",
+    r"brand[- ]new", r"stay tuned", r"we'?ll be (?:right )?back", r"rock show",
+    r"radio (?:one|1)", r"you'?re (?:hanging out|tuned)", r"request",
+    r"прозвуч", r"в эфире", r"у микрофон", r"на очеред", r"из (?:альбома|нового альбома|ep)",
+    r"предлагаю вашему вниманию", r"завершает наш обзор", r"наш обзор продолжает",
+]
+_DJ_CUES_WEAK = [
+    r"\balbum\b", r"\bsingle\b", r"\brecorded\b", r"\blabel\b", r"\bb\.?b\.?c\b",
+    r"\bstudio\b", r"\bconcert\b", r"\bplaylist\b", r"dedicat",
+    r"\bальбом", r"\bкомпозици", r"\bлейбл", r"\bмузыкант", r"\bпластинк", r"\bвыпущен",
+]
+_RE_STRONG = re.compile("|".join(_DJ_CUES_STRONG), re.IGNORECASE)
+_RE_WEAK = re.compile("|".join(_DJ_CUES_WEAK), re.IGNORECASE)
+
+
+def _cue_score(text: str) -> int:
+    """DJ-cue points in a run's joined text: strong hit = 2, weak hit = 1."""
+    return 2 * len(_RE_STRONG.findall(text or "")) + len(_RE_WEAK.findall(text or ""))
+_FLEN = 512          # 32 ms analysis frame
+_FHOP = 256          # 16 ms hop -> ~62.5 Hz envelope sampling
+_WIN_S = 1.0         # decision window
+_MIN_SEG_S = 3.0     # merge anything shorter than this into its neighbour
+
+
+def _frame_features(samples: np.ndarray):
+    """Per-frame RMS, ZCR, spectral flux at 16 ms hop (vectorised)."""
+    if len(samples) < _FLEN:
+        samples = np.pad(samples, (0, _FLEN - len(samples)))
+    frames = np.lib.stride_tricks.sliding_window_view(samples, _FLEN)[::_FHOP]
+    win = np.hanning(_FLEN).astype("float32")
+    wf = frames * win
+    rms = np.sqrt(np.mean(wf * wf, axis=1) + 1e-12)
+    zcr = np.mean(np.abs(np.diff(np.sign(frames), axis=1)) > 0, axis=1)
+    mag = np.abs(np.fft.rfft(wf, axis=1)).astype("float32")
+    flux = np.sqrt(np.sum(np.diff(mag, axis=0, prepend=mag[:1]) ** 2, axis=1))
+    return rms, zcr, flux
+
+
+def _modulation_4hz(env: np.ndarray, env_hz: float) -> float:
+    """Fraction of the energy-envelope spectrum that sits in the 3–6 Hz (syllabic) band."""
+    e = env - env.mean()
+    if len(e) < 8 or not np.any(e):
+        return 0.0
+    spec = np.abs(np.fft.rfft(e * np.hanning(len(e))))
+    freqs = np.fft.rfftfreq(len(e), d=1.0 / env_hz)
+    total = float(spec.sum()) + 1e-9
+    band = float(spec[(freqs >= 3.0) & (freqs <= 6.0)].sum())
+    return band / total
+
+
+def analyze_structure(
+    samples,
+    sr: int = _SR,
+    ler_thr: float = 0.30,
+    mod_thr: float = 0.18,
+    silence_rel_db: float = 33.0,
+) -> list[dict]:
+    """Segment audio into speech/music/silence. Thresholds tuned on real radio; exposed so
+    the eval harness can sweep them."""
+    samples = np.asarray(samples, dtype="float32")
+    rms, zcr, flux = _frame_features(samples)
+    env_hz = sr / _FHOP
+    per_win = max(1, int(_WIN_S * env_hz))
+    n_win = max(1, len(rms) // per_win)
+
+    # Silence floor: relative to the loud parts (robust to absolute level).
+    loud = np.percentile(rms, 95) + 1e-9
+    sil_floor = loud * (10 ** (-silence_rel_db / 20.0))
+
+    kinds: list[str] = []
+    for w in range(n_win):
+        a, b = w * per_win, (w + 1) * per_win
+        r = rms[a:b]
+        if float(np.median(r)) < sil_floor:
+            kinds.append("silence")
+            continue
+        ler = float(np.mean(r < 0.5 * (r.mean() + 1e-9)))
+        # modulation over a ±1 window context for a stable estimate
+        ctx = rms[max(0, a - per_win):min(len(rms), b + per_win)]
+        mod = _modulation_4hz(ctx, env_hz)
+        zvar = float(np.var(zcr[a:b]))
+        speechy = (mod >= mod_thr) + (ler >= ler_thr) + (zvar >= 0.02)
+        kinds.append("speech" if speechy >= 2 else "music")
+
+    kinds = _median_smooth(kinds, k=5)
+    return _to_segments(kinds, _WIN_S, len(samples) / sr)
+
+
+def refine_music_regions(structure, asr_segments, settings) -> list[MusicRegion]:
+    """Music regions for recognition, refined by ASR coverage (ADR-0022).
+
+    The spectral discriminator mislabels vocal rock / live concerts as speech. ASR is the
+    tell: a structure "speech" span where almost no real speech survived ASR is actually
+    music. Returns the music regions (`[{start,end,kind:'music'}]`, merged, >= min block).
+
+    Coverage is by TIME on already-filtered segments, ignoring low-confidence rows so a
+    confident Whisper hallucination over music can't keep the span classified as speech.
+    Silence is never reclassified (only structure 'speech' spans are re-examined).
+    """
+    # The docstring above still says `[{start,end,kind:'music'}]` in the register and the
+    # ADRs; the values are unchanged, the container is now `MusicRegion` (review section 4).
+
+    if not structure:
+        return []
+    floor = settings.music_asr_conf_floor
+    segs = [
+        s for s in (asr_segments or [])
+        if (s.get("confidence") if s.get("confidence") is not None else 1.0) >= floor
+    ]
+
+    def coverage(rs: float, re: float) -> float:
+        dur = re - rs
+        if dur <= 0:
+            return 1.0
+        covered = 0.0
+        for s in segs:
+            a, b = max(rs, float(s["start"])), min(re, float(s["end"]))
+            if b > a:
+                covered += b - a
+        return covered / dur
+
+    reclassed: list[dict] = []
+    for r in structure:
+        kind = r.get("kind")
+        if (kind == "speech"
+                and coverage(float(r["start"]), float(r["end"]))
+                < settings.music_asr_speech_cover):
+            kind = "music"
+        reclassed.append({"start": float(r["start"]), "end": float(r["end"]), "kind": kind})
+
+    merged: list[dict] = []
+    for r in reclassed:
+        if merged and merged[-1]["kind"] == r["kind"]:
+            merged[-1]["end"] = r["end"]
+        else:
+            merged.append(dict(r))
+    return [
+        MusicRegion(r["start"], r["end"]) for r in merged
+        if r["kind"] == "music" and (r["end"] - r["start"]) >= settings.music_min_block_s
+    ]
+
+
+def detect_talk_islands(asr_segments, settings, host_turns=None) -> list[dict]:
+    """Host-speech intervals that bound songs (ADR-0024/0025) — `[{start,end}]`, ordered.
+
+    DJ talk between songs is the reliable boundary the energy split + spectral discriminator
+    miss on compressed FM rips. Segments are chained into runs (gaps <= `music_talk_gap_s`).
+
+    **Diarization is the PRIMARY signal (ADR-0024 amend).** If `host_turns` show the dominant
+    speaker (the host) is talking over a run, that run is a boundary with NO cue words required
+    (it just needs to be >= `music_talk_host_min_s` — host announcements between songs are often
+    short). This is the robust signal: the host recurs across the whole show, a singer is
+    confined to one song. The DJ-cue lexicon is only a FALLBACK for runs that diarization can't
+    confirm as host (single-cluster shows, missing diarization): such a run needs to be
+    >= `music_talk_min_s` AND score >= `music_talk_cue_min`. Lyrics (non-host, no cues) are
+    never flagged either way.
+    """
+    segs = sorted(
+        (
+            {"start": float(s["start"]), "end": float(s.get("end") or s["start"]),
+             "text": (s.get("text") or "")}
+            for s in (asr_segments or []) if (s.get("text") or "").strip()
+        ),
+        key=lambda s: s["start"],
+    )
+    if not segs:
+        return []
+    runs: list[list[dict]] = [[segs[0]]]
+    for s in segs[1:]:
+        if s["start"] - runs[-1][-1]["end"] <= settings.music_talk_gap_s:
+            runs[-1].append(s)
+        else:
+            runs.append([s])
+
+    host_iv = [(float(t["start"]), float(t["end"])) for t in (host_turns or [])]
+
+    def host_covers(a: float, b: float) -> bool:
+        if not host_iv:
+            return False
+        dur = max(b - a, 1e-6)
+        cov = sum(max(0.0, min(b, te) - max(a, ts)) for ts, te in host_iv)
+        return cov / dur >= 0.5
+
+    islands: list[dict] = []
+    for run in runs:
+        start, end = run[0]["start"], run[-1]["end"]
+        host = host_covers(start, end)
+        # Host-covered runs use the lower length bar and need no cues; otherwise the cue path.
+        if (end - start) < (settings.music_talk_host_min_s if host else settings.music_talk_min_s):
+            continue
+        if host or _cue_score(" ".join(r["text"] for r in run)) >= settings.music_talk_cue_min:
+            islands.append({"start": round(start, 2), "end": round(end, 2)})
+    return islands
+
+
+def subtract_talk_islands(regions, islands, min_block_s: float) -> list[MusicRegion]:
+    """Remove host-talk intervals from each music region (ADR-0024): splits a region at a DJ
+    break and trims an intro/outro off its head/tail. Sub-spans shorter than `min_block_s`
+    are dropped (a music sliver between two talk bursts isn't a track). Pure."""
+    require(MusicRegion, regions, "subtract_talk_islands(regions=)")
+    if not islands:
+        return list(regions)
+    iv = sorted(((float(i["start"]), float(i["end"])) for i in islands), key=lambda x: x[0])
+    out: list[MusicRegion] = []
+    for r in regions:
+        rs, re_ = r.start, r.end
+        cursor = rs
+        for a, b in iv:
+            a, b = max(a, rs), min(b, re_)
+            if b <= a:
+                continue
+            if a - cursor >= min_block_s:
+                out.append(MusicRegion(round(cursor, 2), round(a, 2)))
+            cursor = max(cursor, b)
+        if re_ - cursor >= min_block_s:
+            out.append(MusicRegion(round(cursor, 2), round(re_, 2)))
+    out.sort(key=lambda x: x.start)
+    return out
+
+
+def _median_smooth(kinds: list[str], k: int = 5) -> list[str]:
+    if len(kinds) < k:
+        return kinds
+    out = list(kinds)
+    half = k // 2
+    for i in range(len(kinds)):
+        lo, hi = max(0, i - half), min(len(kinds), i + half + 1)
+        window = kinds[lo:hi]
+        out[i] = max(set(window), key=window.count)
+    return out
+
+
+def _to_segments(kinds: list[str], win_s: float, total_s: float) -> list[dict]:
+    if not kinds:
+        return [{"start": 0.0, "end": round(total_s, 2), "kind": "speech"}]
+    segs: list[dict] = []
+    start = 0
+    for i in range(1, len(kinds) + 1):
+        if i == len(kinds) or kinds[i] != kinds[start]:
+            segs.append({
+                "start": round(start * win_s, 2),
+                "end": round(min(i * win_s, total_s), 2),
+                "kind": kinds[start],
+            })
+            start = i
+    # enforce min duration: absorb tiny segments into the previous one
+    merged: list[dict] = []
+    for s in segs:
+        if merged and (s["end"] - s["start"]) < _MIN_SEG_S:
+            merged[-1]["end"] = s["end"]
+        elif merged and merged[-1]["kind"] == s["kind"]:
+            merged[-1]["end"] = s["end"]
+        else:
+            merged.append(dict(s))
+    # second pass: coalesce now-adjacent same-kind
+    out: list[dict] = []
+    for s in merged:
+        if out and out[-1]["kind"] == s["kind"]:
+            out[-1]["end"] = s["end"]
+        else:
+            out.append(dict(s))
+    return out
+
+
+def window_features(samples, sr: int = _SR) -> list[dict]:
+    """Per-decision-window raw features (for threshold diagnostics / tuning)."""
+    samples = np.asarray(samples, dtype="float32")
+    rms, zcr, flux = _frame_features(samples)
+    env_hz = sr / _FHOP
+    per_win = max(1, int(_WIN_S * env_hz))
+    n_win = max(1, len(rms) // per_win)
+    loud = np.percentile(rms, 95) + 1e-9
+    out = []
+    for w in range(n_win):
+        a, b = w * per_win, (w + 1) * per_win
+        r = rms[a:b]
+        ctx = rms[max(0, a - per_win):min(len(rms), b + per_win)]
+        out.append({
+            "t": round(w * _WIN_S, 1),
+            "rms_rel_db": round(20 * np.log10((float(np.median(r)) + 1e-9) / loud), 1),
+            "ler": round(float(np.mean(r < 0.5 * (r.mean() + 1e-9))), 3),
+            "mod4": round(_modulation_4hz(ctx, env_hz), 3),
+            "zvar": round(float(np.var(zcr[a:b])), 4),
+        })
+    return out
+
+
+def summarize(segments: list[dict]) -> dict:
+    """Coverage by kind (seconds) — for metrics/telemetry."""
+    agg: dict[str, float] = {}
+    for s in segments:
+        agg[s["kind"]] = round(agg.get(s["kind"], 0.0) + (s["end"] - s["start"]), 1)
+    return agg
+
+
+def vad_music_regions(
+    samples, sr: int = _SR, merge_gap_s: float = 5.0, min_music_s: float = 15.0,
+    min_talk_s: float = 0.0,
+) -> list[MusicRegion]:
+    """Music regions from the SPEECH detector alone: VAD spans are talk, music is the rest.
+
+    This is the edge that breaks the pipeline's dependency CYCLE (see
+    `docs/pipeline-architecture-review.md` §6). The chain it replaces —
+    `refine_music_regions` + `detect_talk_islands` + `subtract_talk_islands` — reads the ASR
+    transcript, while `plan_chunks` decides what ASR sees from the structure map. That loop is
+    why an ASR-only change moved DJ-break recall by two, and why no fix on either side could
+    state a blast radius. This function reads audio and nothing else.
+
+    Not adopted for scoring better. Measured against the owner's hand split of N175 it is
+    roughly level with the chain (14/14 DJ breaks vs 13/14, 94.6% vs 97.1% agreement); the
+    payoff is that everything downstream becomes reasonable-about. Pure.
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    total = len(samples) / sr
+    spans = get_speech_timestamps(
+        samples,
+        VadOptions(min_speech_duration_ms=500, min_silence_duration_ms=2000,
+                   max_speech_duration_s=30.0, speech_pad_ms=200),
+        sampling_rate=sr,
+    )
+    talk: list[list[float]] = []
+    for t in spans:
+        a, b = t["start"] / sr, t["end"] / sr
+        if talk and a - talk[-1][1] <= merge_gap_s:
+            talk[-1][1] = b
+        else:
+            talk.append([a, b])
+
+    # A merged run shorter than `min_talk_s` is not a DJ break - it is the detector firing on
+    # sung vocals. Measured on the two hand splits, VAD's speech RECALL generalises (95.1% on
+    # N175, 95.4% on N176) but its PRECISION does not (90.2% -> 69.5%): the second show has
+    # more vocal music, and every one of those false spans carves a hole in a song. Real breaks
+    # in both shows run 16-72 s, so length looked like it would separate the two populations
+    # without reading text - it does on N175 and only partly on N176, where sustained vocals
+    # merge into runs as long as a real break (ADR-0042, acceptance run 2).
+    # 0.0 keeps every run, which is the behaviour this parameter was added under.
+    if min_talk_s > 0:
+        talk = [r for r in talk if r[1] - r[0] >= min_talk_s]
+
+    out: list[MusicRegion] = []
+    cursor = 0.0
+    for a, b in talk:
+        if a - cursor >= min_music_s:
+            out.append(MusicRegion(round(cursor, 2), round(a, 2)))
+        cursor = max(cursor, b)
+    if total - cursor >= min_music_s:
+        out.append(MusicRegion(round(cursor, 2), round(total, 2)))
+    return out

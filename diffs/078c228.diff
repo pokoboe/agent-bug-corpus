@@ -1,0 +1,114 @@
+--- old/tooling/verify_entities_unit.py
++++ fix/tooling/verify_entities_unit.py
+@@ -909,6 +909,7 @@
+     # version that re-quoted the phrase would still pass every value check below while linking
+     # nothing on the real archive, which is exactly the failure this spec already shipped once.
+     import app.pipeline.announce as _announce
++    import app.pipeline.namefix as M
+     from app.pipeline.mbid import PERSON_GROUND_FLOOR, resolve_person_mbid
+     from app.pipeline.namefix import similarity
+ 
+@@ -971,6 +972,42 @@
+         _announce._mb_get = _stub([{"id": "mb-y", "name": "Anybody"}])
+         check("MB person: an empty name asks MusicBrainz nothing",
+               resolve_person_mbid("   ", SimpleNamespace()) is None and not _sent)
++
++        # /code-review, 2026-09-11: the stub recorded `path` and `limit` and NOTHING asserted
++        # either, so two mutations survived all eight checks — `artist` -> `recording` (queries
++        # the wrong MB entity type, links nothing) and `limit: 8` -> `limit: 1`, which is the
++        # worse one: with a single row `len(grounded)` is at most 1 by construction, so the
++        # homonym branch can never fire and "a homonym SET mints nothing" passes vacuously.
++        _sent.clear()
++        _announce._mb_get = _stub([{"id": "mb-pierre", "name": "Pierre Bastien"}])
++        resolve_person_mbid("Пьер Бастиен", SimpleNamespace())
++        check("MB person: it asks the ARTIST endpoint",
++              _sent and _sent[0]["path"] == "artist", str(_sent))
++        check("MB person: it asks for enough rows for a homonym set to BE one",
++              _sent and _sent[0]["limit"] >= 2, str(_sent))
++
++        # A hit sitting exactly ON the floor must be accepted: `>=` -> `>` survived too, because
++        # the Bastien case measures 0.947 and never exercised the boundary.
++        _announce._mb_get = _stub([{"id": "mb-edge", "name": "EDGE"}])
++        _orig_sim = M.similarity
++        try:
++            M.similarity = lambda a, b: PERSON_GROUND_FLOOR  # exactly on the floor
++            check("MB person: a hit exactly ON the floor is grounded, not dropped",
++                  resolve_person_mbid("Что угодно", SimpleNamespace()) == ("mb-edge", "EDGE"))
++        finally:
++            M.similarity = _orig_sim
++
++        # An unquoted query has the whole Lucene metacharacter set live. `_lucene` is for the
++        # QUOTED form and does not solve this; an unescaped `/` or `:` makes MB answer 400,
++        # `_mb_get` swallows it, and the person is scored unresolvable forever.
++        _sent.clear()
++        _announce._mb_get = _stub([])
++        resolve_person_mbid("АС/ДС: ретроспектива", SimpleNamespace())
++        check("MB person: Lucene metacharacters never reach the query",
++              _sent and not set(_sent[0]["query"]) & set(r'+-&|!(){}[]^"~*?:\/'), str(_sent))
++        _sent.clear()
++        check("MB person: a name that is ALL metacharacters asks nothing",
++              resolve_person_mbid("!!!", SimpleNamespace()) is None and not _sent)
+     finally:
+         _announce._mb_get = _real_mb_get
+ 
+--- old/worker/app/pipeline/mbid.py
++++ fix/worker/app/pipeline/mbid.py
+@@ -10,6 +10,8 @@
+ never mint canonical ids beyond that recorded, auditable choice.
+ """
+ 
++
++import re
+ 
+ import httpx
+ 
+@@ -186,7 +188,27 @@
+     return hits[0] if len(hits) == 1 else None
+ 
+ 
+-PERSON_GROUND_FLOOR = 0.82  # the announcement recognizer's own grounding floor (#3B)
++# The announcement recognizer's grounding floor (#3B), imported rather than re-typed. It was a
++# third literal 0.82 carrying a third copy of the same comment, and the docstring below argues
++# that this exact number cannot move without losing Cheikha Rimitti — an argument that is worth
++# nothing if tuning the recognizer silently desynchronizes this module.
++from app.pipeline.announce import _GROUND_SKEL_SIM as PERSON_GROUND_FLOOR  # noqa: E402
++
++_LUCENE_BARE = re.compile(r'[+\-&|!(){}\[\]^"~*?:\/]+')
++
++
++def _bare_query(q: str) -> str:
++    """Neutralise Lucene metacharacters for an UNQUOTED query.
++
++    `announce._lucene` is not the right tool here and reusing it would be the bug: it strips the
++    two characters that break a QUOTED phrase (a backslash and a double quote), because inside
++    quotes everything else is literal. Unquoted, the whole metacharacter set is live — `AC/DC`
++    transliterates to `ak/dk` and the `/` opens a Lucene regex, while «Дэвид Линч: ретроспектива»
++    carries a `:` that Lucene reads as a field separator. Either makes MusicBrainz answer 400,
++    which `_mb_get` swallows into `{}`, which reads as "no such person" forever with no error
++    counted anywhere.
++    """
++    return _LUCENE_BARE.sub(" ", q or "").strip()
+ 
+ 
+ def resolve_person_mbid(said: str, s) -> tuple[str, str] | None:
+@@ -209,7 +231,7 @@
+     | the host said | the true artist | its score | what this would write | its score |
+     |---|---|---|---|---|
+     | «Нилс Клайн» | Nels Cline | 0.94 | Nils Nelleßen (a German ACTOR) | 0.82 |
+-    | «Шейка Ремити» | Cheikha Rimitti | **0.80 — below the floor** | Eremiti | **0.82 — above it** |
++    | «Шейка Ремити» | Cheikha Rimitti | **0.80 — under it** | Eremiti | **0.82 — over it** |
+     | «Товт» | — | — | Tovte | 0.89 |
+ 
+     Read the middle row twice: the grounding prefers the wrong answer to the right one. Raising
+@@ -237,7 +259,10 @@
+     from app.pipeline.namefix import similarity, transliterate
+ 
+     said = (said or "").strip()
+-    q = transliterate(said).strip()
++    # Escape BEFORE the emptiness guard, not at the call site: «!!!» transliterates to `!!!`,
++    # which is non-empty and collapses to "" once the metacharacters go — and an empty query
++    # asks MusicBrainz for everything.
++    q = _bare_query(transliterate(said))
+     if not said or not q:
+         return None
+     rows = _mb_get("artist", {"query": q, "limit": 8}, s).get("artists") or []

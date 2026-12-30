@@ -1,0 +1,115 @@
+--- old/tooling/verify_reading_unit.py
++++ fix/tooling/verify_reading_unit.py
+@@ -430,11 +430,51 @@
+     assert b[0]["t"] == 455.0, b   # the music marker itself is untouched
+ 
+ 
++def test_fold_dangling_articles() -> None:
++    """REC-fa8b0fc9: the DJ names an act ("…The") then its track cuts in and he finishes
++    ("Good Life…") after it, splitting the band name across two blocks. A lone trailing Latin
++    article before a track folds forward into the next speech block so the name reads whole."""
++    from app.pipeline.reading import _fold_dangling_articles
++
++    def sp(t, e, text, spk=None):
++        return {"kind": "speech", "t": t, "end": e, "text": text, "speaker": spk}
++
++    def mu(t, e):
++        return {"kind": "music", "t": t, "end": e}
++
++    # the core case: "«The" | [track] | "Good Life»" -> reunited in the second block
++    b = [sp(228, 260, "«пустая постель» «The"), mu(262, 418), sp(419, 450, "Good Life» – группа")]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "«пустая постель»", b[0]
++    assert b[2]["text"] == "«The Good Life» – группа", b[2]
++    # a DIFFERENT speaker after the track (a guest) -> never inherit the host's dangling article
++    b = [sp(228, 260, "…the", 1), mu(262, 418), sp(419, 450, "band plays on", 2)]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "…the" and b[2]["text"] == "band plays on", b
++    # an indefinite/homograph token ("an") is not in the definite-only set -> untouched
++    b = [sp(0, 10, "here is an", 1), mu(11, 20), sp(21, 30, "apple", 1)]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "here is an", b
++    # a Cyrillic sentence-ending word is never an article (Latin-only) -> untouched
++    b = [sp(0, 10, "послушаем спасибо"), mu(11, 20), sp(21, 30, "Дальше")]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "послушаем спасибо" and b[2]["text"] == "Дальше", b
++    # an article NOT followed by a track (ordinary following speech) -> left alone
++    b = [sp(0, 10, "here is the"), sp(11, 20, "band")]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "here is the", b
++    # a lone-article block is never emptied to nothing
++    b = [sp(0, 10, "The"), mu(11, 20), sp(21, 30, "Band")]
++    _fold_dangling_articles(b)
++    assert b[0]["text"] == "The" and b[2]["text"] == "Band", b
++
++
+ def main() -> None:
+     test_build()
+     test_build_ident()
+     test_build_head_ident()
+     test_fold_fragments()
++    test_fold_dangling_articles()
+     test_backextend_starts()
+     test_split_markers()
+     test_tracks()
+--- old/worker/app/pipeline/reading.py
++++ fix/worker/app/pipeline/reading.py
+@@ -298,6 +298,47 @@
+     return out
+ 
+ 
++# Band/label names often open with an article ("The Good Life"). When the DJ names the act right
++# before its track and the track cuts in before he finishes, Whisper strands the lone article at
++# the tail of the pre-track block while the name resumes in the next one. Closed set of DEFINITE
++# articles only (en/fr/es/de/it), matched Latin-only: a bare definite article is an unnatural way
++# to END a sentence, so a trailing one is almost always a dangling name-start — whereas indefinite
++# articles ("a"/"an"/"un") and ambiguous homographs ("i"=English "I") were dropped as false-
++# positive risks. Paired with the same-speaker + before-a-track guards below.
++_DANGLING_ARTICLES = {
++    "the", "le", "la", "les", "el", "los", "las", "der", "die", "das", "il", "lo", "gli",
++}
++
++
++def _fold_dangling_articles(blocks: list[dict]) -> list[dict]:
++    """Fold a lone trailing article at a speech block's end FORWARD past an interrupting track.
++
++    REC-fa8b0fc9: the DJ says "…The" then the track cuts in and he finishes "Good Life…" after it,
++    so the band name reads "«The" | [track] | "Good Life»" across two blocks. If a speech block
++    ENDS with a lone Latin article and the very next block is a music marker, move the article to
++    the start of the next speech block so the name reads whole. Text only — timings and the music
++    marker are untouched; scoped to the across-a-track case (a bare article before ordinary
++    following speech is left alone). Pure; mutates block text in place.
++    """
++    for i, b in enumerate(blocks):
++        nxt = blocks[i + 1] if i + 1 < len(blocks) else None
++        if b.get("kind") != "speech" or nxt is None or nxt.get("kind") != "music":
++            continue
++        toks = (b.get("text") or "").split()
++        if len(toks) < 2:  # never empty a block down to nothing
++            continue
++        bare = toks[-1].strip("«»\"'.,!?…").lower()
++        if not bare.isascii() or bare not in _DANGLING_ARTICLES:
++            continue
++        j = next((k for k in range(i + 1, len(blocks)) if blocks[k].get("kind") == "speech"), None)
++        if j is None or blocks[j].get("speaker") != b.get("speaker"):
++            continue  # same DJ bracketing the track — never attribute the article to a guest
++        article = toks[-1].strip(".,!?…")  # keep casing / opening quote; drop trailing punctuation
++        b["text"] = " ".join(toks[:-1]).rstrip()
++        blocks[j]["text"] = f"{article} {blocks[j]['text']}".strip()
++    return blocks
++
++
+ # Diarization (pyannote) sometimes emits one continuous utterance as two abutting same-speaker
+ # turns (observed a zero-gap split at 452.03 mid-announcement). Chain back across such a split so
+ # the recovered onset is the utterance's true start, not the split point — but only within this
+@@ -534,6 +575,10 @@
+ 
+     # Music sorts before a speech block at the same instant (the marker introduces the run).
+     blocks.sort(key=lambda b: (b["t"], 0 if b["kind"] == "music" else 1))
++
++    # A band name split by its own track ("«The" | [track] | "Good Life»") — reunite the article
++    # with the name in the next block (needs the sorted, music-interleaved list).
++    _fold_dangling_articles(blocks)
+ 
+     # One voice -> no "Speaker 1" noise (honest empty: "Single speaker").
+     voices = {b["speaker"] for b in blocks if b["kind"] == "speech" and b["speaker"] is not None}

@@ -1,0 +1,206 @@
+--- old/tooling/verify_namefix_unit.py
++++ fix/tooling/verify_namefix_unit.py
+@@ -200,27 +200,48 @@
+ props = propose_name_fixes(BLK, local)
+ ok(not props, f"A2: a local act's romanized artist is not proposed — {props}")
+ 
+-# 2. Same script: «Иллюзия» -> «Иллюзии» matches an album's nominative and breaks the
+-#    sentence. A recovery moves Cyrillic -> Latin; anything else is a grammar edit.
+-cyr_target = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Latin Act",
+-               "title": "Иллюзии", "album": None}]
+-ok(not propose_name_fixes(BLK, cyr_target), "A2: a Cyrillic target is not a name recovery")
++# 2. An INFLECTION is not a recovery: «Иллюзия» -> «Иллюзии» matches an album's nominative
++#    and breaks the sentence. The track here is Latin-titled so gate 1 stays out of the way —
++#    the first draft of this check used a Cyrillic title, which gate 1 already emptied, so it
++#    passed against its own mutant and proved nothing.
++infl = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Latin Act",
++         "title": "Illusion", "album": "Иллюзии"}]
++got_infl = propose_name_fixes(BLK, infl)
++ok(not got_infl, f"A2: an inflection of the same word is not a recovery — {got_infl}")
++
++# 2a. but a MISSPELLING in the same script still is one — this is A1's family and the larger
++#     half of the garbling population on a Russian archive.
++mis = [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
++        "text": "Играла Гражданская Абарона, прекрасно"}]
++got_mis = propose_name_fixes(mis, [], ["Гражданская оборона"])
++ok(got_mis and "Гражданская оборона" in got_mis[0].text,
++   f"A2: a same-script MISSPELLING is still recovered — {got_mis}")
++
++# 2d. a foreign act whose album Shazam returned in Cyrillic keeps its TITLE recovery: gate 1
++#     drops only the artist field, not the row.
++foreign_cyr = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Pierre Bastien",
++                "title": "Eloj Du Piqueupe", "album": "Сборник французской музыки"}]
++got_fc = propose_name_fixes(
++    [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
++      "text": "Играл Пьер Бастиен, песня Элож Дю Пикёп"}], foreign_cyr)
++ok(got_fc and "Eloj Du Piqueupe" in got_fc[0].text,
++   f"A2: a Cyrillic album does not cost the row its other recoveries — {got_fc}")
+ 
+ # 2b. The same-script rule has to hold on its own, not merely as a side effect of gate 1.
+ #     A track whose ARTIST is Cyrillic passes the local-act test (its title/album are Latin)
+ #     and would still offer a same-script "recovery".
+ cyr_artist = [{"start_sec": 40.0, "end_sec": 200.0, "artist": "Иллюзии",
+                "title": "Maria", "album": "Blue"}]
+-ok(not propose_name_fixes(BLK, cyr_artist), "A2: a Cyrillic ARTIST is not a recovery target")
++got_ca = propose_name_fixes(BLK, cyr_artist)
++ok(not got_ca, f"A2: an inflection from a Cyrillic ARTIST is refused — {got_ca}")
+ 
+ # 2c. and the same for the canon pool (source B), which never sees a track at all. It needs a
+ #     MULTI-WORD phrase — `CANON_MIN_WORDS` keeps single words off the canon path, which made
+ #     the first draft of this check inert against its own mutant.
+ CANON_BLK = [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
+               "text": "Играла группа Аквариум Живая, отличная вещь"}]
+-ok(not propose_name_fixes(CANON_BLK, [], ["Аквариум Живой"]),
+-   f"A2: a Cyrillic CANON name is not a recovery target — "
+-   f"{propose_name_fixes(CANON_BLK, [], ['Аквариум Живой'])}")
++got_canon = propose_name_fixes(CANON_BLK, [], ["Аквариум Живой"])
++ok(not got_canon, f"A2: an inflection from the CANON pool is refused too — {got_canon}")
+ 
+ # 3. and the wins must survive both gates — a foreign act, everything Latin.
+ win = [{"t": 0.0, "end": 30.0, "kind": "speech", "segment_type": "host_speech",
+--- old/worker/app/pipeline/namefix.py
++++ fix/worker/app/pipeline/namefix.py
+@@ -99,6 +99,46 @@
+     end_sec: float
+     text: str
+     fixes: list[NameFix] = field(default_factory=list)
++
++
++def _inflection_only(a: str, b: str) -> bool:
++    """Do these two differ ONLY in a short tail — the same word in another case?
++
++    «Иллюзия»/«Иллюзии» share six of seven characters and differ in the ending: a grammar
++    edit. «Абарона»/«оборона» differ from the first character: a misspelling this pass exists
++    to repair. No lexicon and no dependency — the shape of the difference is the signal.
++    """
++    a, b = (a or "").strip().casefold(), (b or "").strip().casefold()
++    if not a or not b or a == b:
++        return False
++    common = 0
++    for x, y in zip(a, b):
++        if x != y:
++            break
++        common += 1
++    return common >= 3 and common >= max(len(a), len(b)) - 2
++
++
++def _inflection_match(phrase: str, canonical: str) -> bool:
++    """Is `canonical` just `phrase`'s own tail words in another case?
++
++    Word-level, because the candidate generator hands whole capitalised RUNS: the property
++    test caught «Песня Иллюзия» -> «Иллюзии» straight through a character-level check — the
++    difference is not a tail, so the check allowed a replacement that DELETES the word
++    «Песня». That is the «Пичес и её» family this pass already carries scars from.
++    """
++    pw, cw = (phrase or "").split(), (canonical or "").split()
++    if not cw or len(cw) > len(pw):
++        return False
++    inflected = False
++    for said, canon in zip(pw[-len(cw):], cw):
++        if said.casefold() == canon.casefold():
++            continue
++        if _inflection_only(said, canon):
++            inflected = True
++            continue
++        return False
++    return inflected
+ 
+ 
+ def _candidates(text: str) -> list[str]:
+@@ -189,10 +229,7 @@
+     `canon_names` — Latin artist names from the canon (source B).
+     Pure: no I/O, no LLM. Host speech only — lyrics are not announcements.
+     """
+-    # Same-script rule as gate 2 below: a Cyrillic canon name cannot be the RECOVERY of
+-    # a Cyrillic phrase, only a re-inflection of it.
+-    canon_pool = _skel_pool(
+-        [(n, "canon") for n in (canon_names or []) if n and not _CYRILLIC.search(n)])
++    canon_pool = _skel_pool([(n, "canon") for n in (canon_names or []) if n])
+     proposals: list[BlockProposal] = []
+ 
+     for b in blocks or []:
+@@ -213,18 +250,15 @@
+             # A2 gate 1 — a LOCAL act. When a track's own title or album is in the speech's
+             # script, the Latin `artist` on that row is Shazam's romanization, not a canonical
+             # name: «Зоопарк» is both what the host said and what the band is called, and
+-            # offering "Zoopark" would rewrite a Russian name into a foreign one. Measured on
+-            # the three processed shows, it is the only wrong ARTIST proposal of 45.
++            # offering "Zoopark" would rewrite a Russian name into a foreign one.
++            # Only the ARTIST field is dropped. Skipping the whole ROW (the first version of
++            # this gate) cost a foreign act every recovery whenever Shazam happened to return a
++            # Cyrillic album for it — «Пьер Бастиен» AND «Элож Дю Пикёп» both silently lost.
++            keys = ("artist", "title", "album")
+             if _CYRILLIC.search(t.get("title") or "") or _CYRILLIC.search(t.get("album") or ""):
+-                continue
+-            near += [(t.get(k) or "", "track") for k in ("artist", "title", "album")]
+-        # A2 gate 2 — this pass RECOVERS a Latin canonical name that ASR rendered
+-        # phonetically. A target in the SAME script as the source is not a name recovery, it
+-        # is a grammar edit: «Иллюзия» -> «Иллюзии» rewrites an inflected word to an album's
+-        # nominative and breaks the sentence it sits in. Same family as «Пичесленд» ->
+-        # «Peachesленд», which is why this pass matches whole capitalised runs at all.
+-        near = [(v, kind) for v, kind in near if v and not _CYRILLIC.search(v)]
+-        near = _skel_pool(near)
++                keys = ("title", "album")
++            near += [(t.get(k) or "", "track") for k in keys]
++        near = _skel_pool([(v, kind) for v, kind in near if v])
+ 
+         new_text, fixes = text, []
+         for phrase in _candidates(text):
+@@ -237,8 +271,17 @@
+             if hit is None:
+                 continue
+             canonical, score, source = hit
+-            if phrase_sk == skeleton(canonical) and phrase == canonical:
++            if phrase == canonical:
+                 continue  # already canonical
++            # A2 gate 2 — «Иллюзия» -> «Иллюзии» is not a name recovery. The ASR text is
++            # correct Russian and the target is the same word in another case, matched off an
++            # album's nominative; applying it breaks the sentence the name sits in. Banning
++            # every same-script target (the first version) was far too broad: it also
++            # foreclosed «Гражданская Абарона» -> «Гражданская оборона», which is the larger
++            # half of the name-garbling population on a RUSSIAN archive and is A1's own family.
++            # So the test is the shape of the difference, not the script.
++            if _inflection_match(phrase, canonical):
++                continue
+             # Word-bounded: a bare `str.replace` also rewrote the name INSIDE a longer word
+             # ("Пичесленд" -> "Peachesленд").
+             new_text = re.sub(rf"(?<!\w){re.escape(phrase)}(?!\w)",
+--- old/worker/app/pipeline/namefix_apply.py
++++ fix/worker/app/pipeline/namefix_apply.py
+@@ -7,7 +7,7 @@
+ Service-role (worker/tooling only).
+ """
+ 
+-from app.pipeline.namefix import propose_name_fixes
++from app.pipeline.namefix import _CYRILLIC, propose_name_fixes
+ 
+ 
+ def _overlap(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+@@ -77,10 +77,26 @@
+         .eq("recording_id", recording_id).execute().data or []
+     )
+     tracks = _with_confirmed_overrides(tracks, track_overrides)
++    # A2 gate 1, archive-wide. The pass drops a LOCAL act's romanized `artist` from the track
++    # pool using evidence on the row itself (its title or album is in the speech's script) —
++    # but the canon pool has no such context, and `artists.name` is populated from the SAME
++    # Shazam identities, so "Mumiy Troll" and "Nochnye Snaipery" would walk straight back in
++    # through source B and rewrite «Мумий Тролль» in Russian speech. Verified live: the canon
++    # path proposed exactly that at score 1.0 while the track gate correctly refused it.
++    # So carry the evidence across: a canon name that is the artist of ANY track whose own
++    # title or album is in the local script is a romanization, not a canonical name.
++    romanized = {
++        (t.get("artist") or "").strip().casefold()
++        for t in (client.table("tracks").select("artist,title,album")
++                  .limit(5000).execute().data or [])
++        if t.get("artist") and (_CYRILLIC.search(t.get("title") or "")
++                                or _CYRILLIC.search(t.get("album") or ""))
++    }
+     canon = [
+         a["name"] for a in
+         (client.table("artists").select("name").eq("status", "active")
+-         .limit(1000).execute().data or []) if a.get("name")
++         .limit(1000).execute().data or [])
++        if a.get("name") and a["name"].strip().casefold() not in romanized
+     ]
+ 
+     proposals = propose_name_fixes(blocks, tracks, canon)
